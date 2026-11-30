@@ -93,3 +93,10 @@ jobs:
             echo "::error::only $count tests ran, floor is 270 — a suite that collects little or nothing passes vacuously (sse-proxy#28)"
             exit 1
           fi
+
+  # krateo-blueprints/charts PUBLISHING.md rule 9 (reusable workflows pinned by commit SHA with a version
+  # comment) and rule 14 (no bare chart push). The shared check refuses any `uses:` that is not pinned.
+  pinned-uses:
+    permissions:
+      contents: read
+    uses: krateo-blueprints/charts/.github/workflows/pinned-uses.yaml@f7efb919f4c8fbe37b01520e37790ab4b7404e63 # 1.14.2
