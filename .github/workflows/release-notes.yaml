@@ -23,7 +23,7 @@ on:
 
 jobs:
   release-notes:
-    uses: krateo-platformops/.github/.github/workflows/release-notes.yaml@main
+    uses: krateo-platformops/.github/.github/workflows/release-notes.yaml@main # floating: 2026-11-30 same org owns the reusable; pinning buys no review gate this org does not already have and costs a PR in every consumer per shared CI fix
     permissions:
       contents: write # the release body and the CHANGELOG commit
       id-token: write # claude-code-action's GitHub App auth; the reusable cannot grant itself this

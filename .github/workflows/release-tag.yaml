@@ -10,7 +10,7 @@ on:
 
 jobs:
   build:
-    uses: krateo-platformops/.github/.github/workflows/component-image-build.yaml@main
+    uses: krateo-platformops/.github/.github/workflows/component-image-build.yaml@main # floating: 2026-11-30 same org owns the reusable; pinning buys no review gate this org does not already have and costs a PR in every consumer per shared CI fix
     permissions:
       contents: read
       packages: write
