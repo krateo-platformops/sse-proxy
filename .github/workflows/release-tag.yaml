@@ -48,10 +48,18 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Mint a token for the chart repo (krateo-platformops)
+        id: app-token
+        if: steps.gen.outputs.skip != 'true'
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          private-key: ${{ secrets.PIN_CI_APP_KEY }}
+          owner: krateo-platformops
       - name: Publish crds-subchart to the chart repo via PR
         if: steps.gen.outputs.skip != 'true'
         env:
-          GH_TOKEN: ${{ secrets.PAT }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -eo pipefail
           cd "$GITHUB_WORKSPACE"
