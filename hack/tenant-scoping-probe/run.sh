@@ -21,9 +21,8 @@
 #   CONFIRM_CLIENTCONFIG_DELETE=yes  lets `teardown` delete the two <user>-clientconfig
 #                                    Secrets; without it that step and the one after it
 #                                    are skipped
-#   LEDGER_NAMESPACE                 required by `verify`: namespace of the ConfigMaps
-#                                    trial-ledger and tenant-plans.
-#                                    TODO(owner): fill in; this script does not look it up.
+#   LEDGER_NAMESPACE                 default krateo-system: namespace of the ConfigMaps
+#                                    trial-ledger and tenant-plans, read by `verify`
 
 set -euo pipefail
 
@@ -36,6 +35,7 @@ JOB="probe-sse-run"
 
 SSE_PROXY_URL="${SSE_PROXY_URL:-http://krateo-sse-proxy.krateo-system.svc:8080}"
 AUTHN_URL="${AUTHN_URL:-http://authn.krateo-system.svc.cluster.local:8082}"
+LEDGER_NAMESPACE="${LEDGER_NAMESPACE:-krateo-system}"
 WAIT_SECONDS="${WAIT_SECONDS:-120}"
 GRACE_SECONDS="${GRACE_SECONDS:-30}"
 
@@ -219,7 +219,6 @@ ns_gone() { # ns_gone <name>: wait out Terminating, succeed only on NotFound
 
 cmd_verify() {
   : "${CONTEXT:?}"
-  : "${LEDGER_NAMESPACE:?set LEDGER_NAMESPACE (TODO(owner): the namespace of ConfigMaps trial-ledger and tenant-plans)}"
   local rc=0 u ns cm out kind lname errf
   errf="$(mktemp)"
   for ns in "tenant-${USERS[0]}" "tenant-${USERS[1]}" "${PROBE_NAMESPACES[@]}"; do

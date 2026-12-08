@@ -77,7 +77,7 @@ export CONFIRM_APPLY=yes
 # teardown; the clientconfig step needs its own, separate go-ahead:
 ./run.sh teardown
 CONFIRM_CLIENTCONFIG_DELETE=yes ./run.sh teardown
-LEDGER_NAMESPACE=<namespace> ./run.sh verify    # TODO(owner): fill in
+./run.sh verify    # LEDGER_NAMESPACE defaults to krateo-system; set it to override
 ```
 
 `SSE_PROXY_URL` defaults to `http://krateo-sse-proxy.krateo-system.svc:8080`. The
@@ -143,7 +143,7 @@ needs more than the token's lifetime will report `INCONCLUSIVE` with
 `krateo-user-layouts` exists. It then checks that `tenant-probe-sse-a`, `tenant-probe-sse-b`,
 `probe-sse-ns-a` and `probe-sse-ns-b` all return NotFound (it waits out
 Terminating, up to four minutes each), and that neither user name appears in the
-ConfigMaps `trial-ledger` and `tenant-plans` in `$LEDGER_NAMESPACE`. It prints only
+ConfigMaps `trial-ledger` and `tenant-plans` in `$LEDGER_NAMESPACE` (default `krateo-system`). It prints only
 yes or no for the ConfigMaps, never their contents.
 
 ## The Job's Role, and its limit
