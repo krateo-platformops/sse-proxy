@@ -1,0 +1,19 @@
+# Two disposable namespaces, one per probe user. Each user is granted `list events`
+# in its own namespace only (10-probe-rbac.yaml). The tenant-<user> namespaces that
+# authn's policies generate on first login carry no events grant, so these bindings
+# are what give each user something to see.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: probe-sse-ns-a
+  labels:
+    app.kubernetes.io/name: sse-proxy-probe
+    app.kubernetes.io/part-of: sse-proxy-tenant-scoping-probe
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: probe-sse-ns-b
+  labels:
+    app.kubernetes.io/name: sse-proxy-probe
+    app.kubernetes.io/part-of: sse-proxy-tenant-scoping-probe

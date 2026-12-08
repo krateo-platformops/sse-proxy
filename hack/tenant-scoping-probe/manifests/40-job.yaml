@@ -1,0 +1,60 @@
+# The probe. Configuration comes from the ConfigMap probe-sse-config (created by
+# run.sh from AUTHN_URL, SSE_PROXY_URL, WAIT_SECONDS, ...) and the script from the
+# ConfigMap probe-sse-script (created by run.sh from probe.py). The Job prints one
+# JSON verdict line and nothing derived from a password, token or kubeconfig.
+#
+# Image: python:3.13-alpine, the multi-arch index digest, as published on Docker Hub
+# on the day this was drafted. It was read with an anonymous HEAD on the registry's
+# manifest endpoint (header Docker-Content-Digest for tag 3.13-alpine), without
+# pulling the image. Re-resolve it when you bump the tag.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: probe-sse-run
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/name: sse-proxy-probe
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sse-proxy-probe
+    spec:
+      restartPolicy: Never
+      serviceAccountName: probe-sse-runner
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: probe
+          image: docker.io/library/python:3.13-alpine@sha256:758d04216452bb905dc25d2c34792b88c111eb4306b754a4cabb655293fca8a5
+          command: ["python3", "-I", "/scripts/probe.py"]
+          envFrom:
+            - configMapRef:
+                name: probe-sse-config
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: probe-sse-script

@@ -1,0 +1,102 @@
+# Per probe namespace: (1) the probe user may list events there, nothing else;
+# (2) the probe Job's ServiceAccount may create events there, nothing else.
+#
+# sse-proxy asks one SubjectAccessReview per namespace: verb "list", resource
+# "events", core group (rbac.go defaultScopingVerb/defaultScopingResource, apiGroup
+# ""). `list` is therefore the only verb the scope needs. If the cluster sets
+# RBAC_SCOPING_VERB or RBAC_SCOPING_RESOURCE, change the Role below to match.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: probe-events-reader
+  namespace: probe-sse-ns-a
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: probe-events-reader
+  namespace: probe-sse-ns-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: probe-events-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: probe-sse-a
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: probe-events-reader
+  namespace: probe-sse-ns-b
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: probe-events-reader
+  namespace: probe-sse-ns-b
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: probe-events-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: probe-sse-b
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: probe-event-writer
+  namespace: probe-sse-ns-a
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: probe-event-writer
+  namespace: probe-sse-ns-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: probe-event-writer
+subjects:
+  - kind: ServiceAccount
+    name: probe-sse-runner
+    namespace: krateo-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: probe-event-writer
+  namespace: probe-sse-ns-b
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: probe-event-writer
+  namespace: probe-sse-ns-b
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: probe-event-writer
+subjects:
+  - kind: ServiceAccount
+    name: probe-sse-runner
+    namespace: krateo-system

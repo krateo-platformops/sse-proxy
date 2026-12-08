@@ -1,0 +1,40 @@
+# Two authn basic users. No groups, on purpose: any group mapped to an admin role
+# would give the user a cluster-wide `list events`, and sse-proxy would then resolve
+# it as unscoped, which voids the isolation result.
+#
+# Users must live in authn's own namespace (krateo-system); authn looks a User up by
+# name there. The password Secrets do not exist yet: the probe Job creates them with
+# a random password generated in the pod (probe.py), under the names below, key
+# `password`. authn compares the login password with that value as stored (it is the
+# password itself, not a hash).
+apiVersion: basic.authn.krateo.io/v1alpha1
+kind: User
+metadata:
+  name: probe-sse-a
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/name: sse-proxy-probe
+spec:
+  displayName: "sse-proxy probe A"
+  avatarURL: ""
+  groups: []
+  passwordRef:
+    name: probe-sse-a-password
+    namespace: krateo-system
+    key: password
+---
+apiVersion: basic.authn.krateo.io/v1alpha1
+kind: User
+metadata:
+  name: probe-sse-b
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/name: sse-proxy-probe
+spec:
+  displayName: "sse-proxy probe B"
+  avatarURL: ""
+  groups: []
+  passwordRef:
+    name: probe-sse-b-password
+    namespace: krateo-system
+    key: password
