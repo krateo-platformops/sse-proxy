@@ -1,0 +1,47 @@
+# Identity of the probe Job. Its lifetime is one run: created by `run.sh apply`,
+# deleted by `run.sh teardown` (after the User CRs and the password Secrets).
+#
+# Kubernetes cannot restrict `create` by resourceNames (the name is not known to
+# the authorizer before the object exists), so the first rule lets this account
+# create ANY Secret in krateo-system for as long as the Role exists. get/delete are
+# limited to the two password Secrets by name. Do not leave this Role in place.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: probe-sse-runner
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/name: sse-proxy-probe
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: probe-sse-runner
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/name: sse-proxy-probe
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["probe-sse-a-password", "probe-sse-b-password"]
+    verbs: ["get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: probe-sse-runner
+  namespace: krateo-system
+  labels:
+    app.kubernetes.io/name: sse-proxy-probe
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: probe-sse-runner
+subjects:
+  - kind: ServiceAccount
+    name: probe-sse-runner
+    namespace: krateo-system
