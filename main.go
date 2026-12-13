@@ -837,7 +837,7 @@ FORMAT JSONEachRow`
 //
 // WHY IT MATTERS. JSONExtractString over Body is a computed expression on a
 // non-indexed column, so it cannot prune: every row surviving the
-// telemetry.source predicate (2.21M of otel_logs' 109.5M on 057) was JSON-parsed,
+// telemetry.source predicate (2.21M of otel_logs' 109.5M on a production cluster) was JSON-parsed,
 // and the endpoint cost ~2s REGARDLESS of result size — a filter matching nothing
 // was the slowest case of all, because nothing could terminate the scan early.
 // otel_logs already carries idx_log_attr_value, a bloom over mapValues(LogAttributes),
@@ -852,7 +852,7 @@ FORMAT JSONEachRow`
 // upstream DeferredDiscoveryRESTMapper self-heal is dead (memCacheClient.Fresh()
 // reports POPULATED, not current) — fixed in otel-collector 1.0.4 (#22/#24), so
 // the window is closed GOING FORWARD, but affected rows persist for otel_logs'
-// 7-day TTL. Measured split on 057 before the fix shipped: stable group/versions
+// 7-day TTL. Measured split on a production cluster before the fix shipped: stable group/versions
 // v0-1-0 3,224/3,225 and v0-3-0 8,159/8,165 (~99.9%), against freshly rolled
 // v1-12-42 0/8 and v0-3-413 0/6. So the loss is concentrated entirely on
 // components rolled during the decay window, not on long-lived compositions.

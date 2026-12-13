@@ -109,7 +109,7 @@ Released together (1.5.0):
   were snake_case (`status_code`, …) and `AuditRecord`'s JSON keys are camelCase, which
   encoding/json does not match. The aliases now equal the keys, and a test keeps them so. On
   a production cluster's newest 200 audit rows the fields now carry values (`statusCode` 200, `traceId`
-  175, `resourceName` 195). No consumer depended on the empty values: no RESTAction on 057 calls
+  175, `resourceName` 195). No consumer depended on the empty values: no RESTAction on a production cluster calls
   sse-proxy's `/audit` (the portal's `audit-records` queries ClickHouse directly), and
   `query_log` holds no sse-proxy audit query since 2026-11-08.
 
