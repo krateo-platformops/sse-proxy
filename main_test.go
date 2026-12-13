@@ -265,7 +265,7 @@ func TestTokenFromRequest_NoQueryToken(t *testing.T) {
 // Children get krateo.io/composition-id from the controller's label; the
 // composition's OWN reconcile events get it because otel-collector#11 returns a
 // root composition's own metadata.uid as the composition-id. Measured on
-// krateo-057: 1,612 of devday-milan's 1,613 own events carried the label.
+// a production cluster: 1,612 of devday-milan's 1,613 own events carried the label.
 // If that regresses, this endpoint silently serves half a feed.
 func TestBuildEventsQuery_CompositionIncludesOwnAndChildren(t *testing.T) {
 	cid := "1b4e28ba-2fa1-11d2-883f-0016d3cca427"

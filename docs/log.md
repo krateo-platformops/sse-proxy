@@ -31,7 +31,7 @@ real router, a live token's stream staying open, a revocation while open, a fail
 and a message queued before the scope narrowed.
 
 ## 2026-11-11 — 1.5.1: one scope resolution per identity, one deadline per request
-In a load test on krateo-057 (25 → 50 virtual users sharing 3 identities), 31 `/events` took
+In a load test on a production cluster (25 → 50 virtual users sharing 3 identities), 31 `/events` took
 11.8–12.8 s at the start of the step, past snowplow's 10 s, so they ended as 499s. ClickHouse
 was idle; in one trace the first ClickHouse query started 8.2 s after the request arrived. Two
 causes:
@@ -61,7 +61,7 @@ Released together (1.5.1):
   host, so most of each 8-way SAR fan-out paid a new TLS handshake. It now keeps 8.
 
 ## 2026-11-10 — 1.5.0: /events is bounded, prunable, and answers before its caller gives up
-A load test on krateo-057 timed out nearly every `/events` read from about 70 req/s of portal
+A load test on a production cluster timed out nearly every `/events` read from about 70 req/s of portal
 traffic, and surfaced them as snowplow 5xx from about 310 req/s. Two causes:
 
 - A scoped read of a quiet namespace never filled `limit`, so it widened 1h → 24h → unbounded.
@@ -81,7 +81,7 @@ at the same deadline (`max_execution_time`, and cancel-on-close with `readonly=2
 
 The proposal defaulted the window to 24h. Diego set it to 168h (2026-11-10), so an `/events`
 call without `window` returns what it did before and no consumer changes. It matters: on
-krateo-057 a `kube-system`-scoped read had no events in the last 24h and 200 in the last 7 days,
+a production cluster, a `kube-system`-scoped read had no events in the last 24h and 200 in the last 7 days,
 so a 24h default would have turned a full panel into an empty one.
 
 Released together (1.5.0):
@@ -108,7 +108,7 @@ Released together (1.5.0):
   `resourceName`, `statusCode`, `traceId` and `sessionId` were always empty: their SELECT aliases
   were snake_case (`status_code`, …) and `AuditRecord`'s JSON keys are camelCase, which
   encoding/json does not match. The aliases now equal the keys, and a test keeps them so. On
-  krateo-057's newest 200 audit rows the fields now carry values (`statusCode` 200, `traceId`
+  a production cluster's newest 200 audit rows the fields now carry values (`statusCode` 200, `traceId`
   175, `resourceName` 195). No consumer depended on the empty values: no RESTAction on 057 calls
   sse-proxy's `/audit` (the portal's `audit-records` queries ClickHouse directly), and
   `query_log` holds no sse-proxy audit query since 2026-11-08.

@@ -506,7 +506,7 @@ func TestQueryEventsWindowed_OtherFailuresStayErrors(t *testing.T) {
 // TestQueryClickHouse_StopsServerSideWithTheCaller pins the settings that make
 // ClickHouse stop when sse-proxy stops waiting. Mutation: drop readonly=2 and
 // ClickHouse ignores cancel_http_readonly_queries_on_client_close for a POST
-// (verified on krateo-057), so abandoned queries run to completion again.
+// (verified on a production cluster), so abandoned queries run to completion again.
 func TestQueryClickHouse_StopsServerSideWithTheCaller(t *testing.T) {
 	f := &fakeEventsCH{}
 	srv := httptest.NewServer(f)
