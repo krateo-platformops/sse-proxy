@@ -252,7 +252,7 @@ func (h *hub) unregister(c *client) {
 // must not stall the fan-out — so an overflowing channel silently discards. The
 // poll cursor then advances past those rows regardless (see poll), so they are lost
 // permanently rather than delayed. That combination was entered 56 times in one morning
-// on krateo-057, in bursts of 500 rows per 3s poll after an idle period, and NOTHING
+// on a production cluster, in bursts of 500 rows per 3s poll after an idle period, and NOTHING
 // could say how much was lost: `delivered` was incremented after the send, so it counted
 // ATTEMPTS. See sse-proxy#30.
 func (h *hub) broadcast(msg sseMessage) (sent, dropped int64) {
@@ -406,7 +406,7 @@ func getEnv(key, fallback string) string {
 // The cursor predicate MUST compare the bare Timestamp column (sse-proxy#25).
 // It used to be `toUnixTimestamp(Timestamp) > lastSeenUnix`: a function over
 // the column defeats every index, so each 3s poll scanned ALL k8s-events rows
-// (measured on krateo-057: 730 granules / ~4.25M rows per poll, 828 polls an
+// (measured on a production cluster: 730 granules / ~4.25M rows per poll, 828 polls an
 // hour, ~3.25 of ClickHouse's 4-core limit). `Timestamp >= lastSeenUnix+1`
 // selects exactly the same rows (toUnixTimestamp truncates to the second, so
 // toUnixTimestamp(ts) > N  <=>  ts >= N+1) and prunes to the newest granule
@@ -453,7 +453,7 @@ type poller struct {
 
 // pollLimit caps one poll. Each client's buffer holds a full poll, so a poll can only drop for a
 // client that is still behind on the previous one. With 64 slots, ordinary bursts of 68 to 257 rows
-// dropped about 1 event in 9 on krateo-057 (sse-proxy#30). A full buffer is about 500 encoded
+// dropped about 1 event in 9 on a production cluster (sse-proxy#30). A full buffer is about 500 encoded
 // events per connected client.
 const pollLimit = 500
 
@@ -656,7 +656,7 @@ func answerCallerGone(w http.ResponseWriter, r *http.Request, component string, 
 // values are bound by ClickHouse, never string-concatenated into the SQL.
 //
 // EVERY QUERY STOPS ON THE SERVER WHEN ITS CALLER STOPS WAITING. Before this,
-// an abandoned query kept running: on krateo-057 under load (2026-11-10) 2,438
+// an abandoned query kept running: on a production cluster under load (2026-11-10) 2,438
 // /events queries ran past the 10s at which snowplow had already given up, up
 // to 64s, and ALL of them ran to completion, so every timed-out request kept
 // burning ClickHouse CPU that the next requests needed. Two settings fix it:
@@ -664,7 +664,7 @@ func answerCallerGone(w http.ResponseWriter, r *http.Request, component string, 
 //   - cancel_http_readonly_queries_on_client_close=1 kills the query when the
 //     HTTP connection closes. ClickHouse honours it only for a READ-ONLY query,
 //     and a POST is not read-only unless readonly is set, so readonly=2 is set
-//     too (read-only, settings still changeable). Verified on krateo-057: a POST
+//     too (read-only, settings still changeable). Verified on a production cluster: a POST
 //     abandoned after 2s ran to completion (6s) with the cancel setting alone,
 //     and was killed (QUERY_WAS_CANCELLED) with readonly=2 added.
 //   - max_execution_time, when ctx has a deadline, is the time remaining to it,
@@ -793,7 +793,7 @@ const namespacePredicatePlaceholder = "/*NAMESPACE_PREDICATE*/"
 // (toDate(TimestampTime)). Timestamp is only the third ORDER BY column and is
 // not in the primary key. TimestampTime is DEFAULT toDateTime(Timestamp), so
 // `TimestampTime >= since` selects exactly the rows `Timestamp >= since` did
-// for an integer since (verified on krateo-057: 0 of 1,087,645 k8s-events rows
+// for an integer since (verified on a production cluster: 0 of 1,087,645 k8s-events rows
 // differ).
 const eventsSQLTemplate = `SELECT
     toUnixTimestamp(Timestamp)                                                      AS ts_unix,
@@ -832,12 +832,12 @@ FORMAT JSONEachRow`
 // composition-id label. otel-collector#11 retired that premise: resolveFromK8s
 // now returns a ROOT composition's own metadata.uid as the composition-id, so
 // the composition's own reconcile events are labelled like everything else.
-// Measured on krateo-057 2026-10-12, devday-milan's own events over 12h matched
+// Measured on a production cluster 2026-10-12, devday-milan's own events over 12h matched
 // by involvedObject.uid: 1,612 rows carried the label, 1 did not.
 //
 // WHY IT MATTERS. JSONExtractString over Body is a computed expression on a
 // non-indexed column, so it cannot prune: every row surviving the
-// telemetry.source predicate (2.21M of otel_logs' 109.5M on 057) was JSON-parsed,
+// telemetry.source predicate (2.21M of otel_logs' 109.5M on a production cluster) was JSON-parsed,
 // and the endpoint cost ~2s REGARDLESS of result size — a filter matching nothing
 // was the slowest case of all, because nothing could terminate the scan early.
 // otel_logs already carries idx_log_attr_value, a bloom over mapValues(LogAttributes),
@@ -852,7 +852,7 @@ FORMAT JSONEachRow`
 // upstream DeferredDiscoveryRESTMapper self-heal is dead (memCacheClient.Fresh()
 // reports POPULATED, not current) — fixed in otel-collector 1.0.4 (#22/#24), so
 // the window is closed GOING FORWARD, but affected rows persist for otel_logs'
-// 7-day TTL. Measured split on 057 before the fix shipped: stable group/versions
+// 7-day TTL. Measured split on a production cluster before the fix shipped: stable group/versions
 // v0-1-0 3,224/3,225 and v0-3-0 8,159/8,165 (~99.9%), against freshly rolled
 // v1-12-42 0/8 and v0-3-413 0/6. So the loss is concentrated entirely on
 // components rolled during the decay window, not on long-lived compositions.
@@ -878,14 +878,14 @@ const compositionIDFilter = "\n  AND LogAttributes['krateo.io/composition-id'] =
 //     mapValues(ResourceAttributes), so this equality skips every granule that
 //     holds no event of the caller's namespaces. The JSON predicate alone could
 //     not: JSONExtractString over Body is computed per row, so a scoped read
-//     JSON-parsed every k8s-events row in its window. Measured on krateo-057
+//     JSON-parsed every k8s-events row in its window. Measured on a production cluster
 //     (2026-11-10), a tenant namespace with 50 events: 206 granules / 1,222,877
 //     rows / 1.38 GiB / ~3.1 CPU-s for the 7-day read, against 2 granules /
 //     30,332 rows / 10 MiB / ~70 CPU-ms with this predicate.
 //   - The SECOND one stays the authority on scope. The API server rejects an
 //     Event whose involvedObject.namespace differs from its own namespace, so
 //     for a namespaced object the two are equal (0 mismatches over 1.09M rows on
-//     krateo-057). They DIFFER for an event about a cluster-scoped object: the
+//     a production cluster). They DIFFER for an event about a cluster-scoped object: the
 //     involved object has no namespace, but the Event lives in some namespace
 //     (usually "default"). The resource predicate alone would hand those
 //     cluster-wide events to a caller who may read events in that namespace;
@@ -930,7 +930,7 @@ const (
 	defaultAuditRequestTimeout = 8 * time.Second
 	// defaultAuditQueryTimeout bounds one /audit read. It is longer than the
 	// /events one because /audit has no partial answer to give: a deadline is
-	// a 500. krateo_audit is small (2,683 rows on krateo-057, 2026-11-10), so
+	// a 500. krateo_audit is small (2,683 rows on a production cluster, 2026-11-10), so
 	// a healthy read takes milliseconds and only a saturated ClickHouse comes
 	// near it. It stays below snowplow's 10s upstream timeout.
 	defaultAuditQueryTimeout = 8 * time.Second
@@ -944,7 +944,7 @@ const (
 // already holds n rows, every row outside it is strictly older than every row
 // inside it, so none of them can enter the top n — the narrow answer IS the
 // full answer. A step holding fewer than n rows proves nothing, so the next
-// (wider) one runs. Only the scan shrinks (devday-milan on krateo-057: 528
+// (wider) one runs. Only the scan shrinks (devday-milan on a production cluster: 528
 // granules for 7 days vs 4 for the last hour).
 var eventsWindowSteps = []time.Duration{time.Hour, 24 * time.Hour}
 
@@ -1142,7 +1142,7 @@ func handleEvents(cfg config, client *http.Client, scoper *rbacScoper) http.Hand
 
 		// ONE DEADLINE FOR THE WHOLE REQUEST. Until 1.5.1 the query deadline
 		// started after scope resolution, so a slow resolution plus a full query
-		// budget overran snowplow's 10s: on krateo-057 (2026-11-11) a request's
+		// budget overran snowplow's 10s: on a production cluster (2026-11-11) a request's
 		// first ClickHouse POST started 8.2s after it arrived. Now resolution
 		// runs under the request deadline and the ClickHouse budget is cut to
 		// what is left of it (eventsQueryBudget).

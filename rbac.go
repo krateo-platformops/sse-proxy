@@ -537,7 +537,7 @@ const (
 // resolution error propagates to the caller, which must fail closed.
 //
 // ONE RESOLUTION PER KEY AT A TIME. Before 1.5.1 every miss ran resolve()
-// itself. On krateo-057 (2026-11-11, load step 25 -> 50 virtual users sharing
+// itself. On a production cluster (2026-11-11, load step 25 -> 50 virtual users sharing
 // 3 identities) the cache entries had lapsed in an idle gap, so the burst of
 // /events that followed ran about 16 identical fan-outs per identity at once
 // (a cluster-wide SAR, a namespace list, a SAR per namespace each), and 31
