@@ -122,7 +122,7 @@ cluster running this proxy had that frontend.
 
 That move also exposed a gap. A cross-origin `fetch` with `Authorization` needs a preflight,
 which this proxy answered with 401, so the bell could not connect on a cluster with no gateway
-answering preflights. a0-openstack-d3 was in that state. `withCORS` now answers them first.
+answering preflights. `withCORS` now answers them first.
 
 ## 2026-08-14 — auth hardened to mandatory-by-design (no pass-through, unreleased)
 
