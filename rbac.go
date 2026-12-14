@@ -87,7 +87,7 @@ const (
 	// WHY. Before this, handleAudit shared the events scoper, so the RBAC rule that gated the audit
 	// trail was `RBAC_SCOPING_VERB/RESOURCE` — `list events` by default. Anyone who could list a
 	// namespace's events could read its audit trail, and an audit-read capability could not be told
-	// apart from events access. The CMP's B2 work needs them distinguishable: audit-read is granted
+	// apart from events access. Callers that grant audit-read separately need them distinguishable: audit-read is granted
 	// to auditor, tenant-admin and org-admin, and NOT to everyone who can see events.
 	//
 	// These may name a VIRTUAL resource. RBAC permits rules on resources that do not exist as CRDs

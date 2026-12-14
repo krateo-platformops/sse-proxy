@@ -5,9 +5,9 @@ package main
 // /events (rbac.go). It reads the audit trail the OTel collector writes to
 // ClickHouse `krateo_audit` (event.name="audit", 365-day retention), NOT
 // otel_logs. snowplow deliberately does not host this read surface, so the
-// portal's audit view calls here (C8 / krateo-blueprints/krateo-acmp#59).
+// portal's audit view calls here.
 //
-// Tenant isolation (the C7 invariant, enforced here): a scoped caller only ever
+// Tenant isolation (the invariant enforced here): a scoped caller only ever
 // sees audit rows whose k8s.namespace.name is in its SubjectAccessReview-derived
 // namespace set; cluster-scoped/admin audit rows (empty namespace) are visible
 // only to an unscoped/allowAll caller. Writes are never reachable from here.

@@ -52,7 +52,7 @@ func serveAudit(t *testing.T, ch *clickhouseStub, user string) *httptest.Respons
 	return w
 }
 
-// The C7 invariant at request time: a caller authorized for NO namespace gets
+// The tenant-isolation invariant at request time: a caller authorized for NO namespace gets
 // an empty list AND no ClickHouse round-trip. Asserting only "[]" would also be
 // satisfied by an empty database; the zero-call assertion is what proves the
 // short-circuit (delete the empty-scope branch in handleAudit and this goes red).

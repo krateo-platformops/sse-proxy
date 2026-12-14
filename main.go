@@ -1381,7 +1381,7 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 func newRouter(cfg config, auth authConfig, h *hub, client *http.Client, scoper, auditScoper *rbacScoper) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/events", auth.requireBearer(handleEvents(cfg, client, scoper)))
-	// /audit is scoped to the caller's namespaces exactly like /events (C8).
+	// /audit is scoped to the caller's namespaces exactly like /events.
 	mux.HandleFunc("/audit", auth.requireBearer(handleAudit(cfg, client, auditScoper)))
 	mux.HandleFunc("/notifications/", auth.requireBearer(handleSSE(h, scoper)))
 	mux.HandleFunc("/notifications", auth.requireBearer(handleSSE(h, scoper)))
