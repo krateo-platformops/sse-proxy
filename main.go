@@ -1375,20 +1375,45 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 // Main
 // ---------------------------------------------------------------------------
 
-// newRouter builds every route. Each endpoint except /health takes the JWT in the
-// Authorization header or the session cookie, and withCORS answers preflights
-// before any of that. /health stays unauthenticated for k8s probes.
-func newRouter(cfg config, auth authConfig, h *hub, client *http.Client, scoper, auditScoper *rbacScoper) http.Handler {
+// routeInfo is one registered route: its ServeMux pattern and whether the route sits
+// behind requireBearer. openapi_test.go compares this table with the OpenAPI document,
+// so a route registered anywhere but through buildMux is invisible to that test.
+type routeInfo struct {
+	pattern       string
+	authenticated bool
+}
+
+// buildMux registers every route and returns the mux with the table of what it registered.
+// Each endpoint except /health and /openapi.json takes the JWT in the Authorization header
+// or the session cookie. /health stays unauthenticated for k8s probes, and /openapi.json
+// so a client can discover the API before it holds a token.
+func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, auditScoper *rbacScoper) (*http.ServeMux, []routeInfo) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/events", auth.requireBearer(handleEvents(cfg, client, scoper)))
+	var routes []routeInfo
+	protected := func(pattern string, next http.HandlerFunc) {
+		routes = append(routes, routeInfo{pattern: pattern, authenticated: true})
+		mux.HandleFunc(pattern, auth.requireBearer(next))
+	}
+	open := func(pattern string, next http.HandlerFunc) {
+		routes = append(routes, routeInfo{pattern: pattern})
+		mux.HandleFunc(pattern, next)
+	}
+	protected("/events", handleEvents(cfg, client, scoper))
 	// /audit is scoped to the caller's namespaces exactly like /events.
-	mux.HandleFunc("/audit", auth.requireBearer(handleAudit(cfg, client, auditScoper)))
-	mux.HandleFunc("/notifications/", auth.requireBearer(handleSSE(h, scoper)))
-	mux.HandleFunc("/notifications", auth.requireBearer(handleSSE(h, scoper)))
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+	protected("/audit", handleAudit(cfg, client, auditScoper))
+	protected("/notifications/", handleSSE(h, scoper))
+	protected("/notifications", handleSSE(h, scoper))
+	open("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, "ok")
 	})
+	open("/openapi.json", handleOpenAPI)
+	return mux, routes
+}
+
+// newRouter builds every route; withCORS answers preflights before any authentication.
+func newRouter(cfg config, auth authConfig, h *hub, client *http.Client, scoper, auditScoper *rbacScoper) http.Handler {
+	mux, _ := buildMux(cfg, auth, h, client, scoper, auditScoper)
 	return withCORS(mux)
 }
 
