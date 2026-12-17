@@ -4,7 +4,7 @@ go 1.26.10
 
 require (
 	github.com/golang-jwt/jwt/v5 v5.2.2
-	github.com/krateo-platformops/plumbing v1.143.0
+	github.com/krateo-platformops/plumbing v1.144.0
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.72.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp v1.47.0

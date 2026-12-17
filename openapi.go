@@ -111,7 +111,7 @@ const openAPIDocumentTemplate = `{
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A JWT signed RS256 by authn, verified against the key set at authn's /.well-known/jwks.json (URL_AUTHN, or JWT_JWKS_URL), selected by the token's kid. The signature is always checked. exp is required and enforced (5 s leeway): a correctly signed token without exp is refused with 401, as is an expired one. iss and aud are not checked. Any RSA PKCS#1 v1.5 algorithm (RS256, RS384, RS512) is accepted, authn signs RS256; every other algorithm, including none, HMAC, ECDSA and RSA-PSS, is refused. A token that is expired or invalid answers 401; a key that cannot be fetched or is unknown answers 503. Checked first when both a header and a cookie are present."
+        "description": "A JWT signed RS256 by authn, verified against the key set at authn's /.well-known/jwks.json (URL_AUTHN, or JWT_JWKS_URL), selected by the token's kid. The signature is always checked. exp is required and enforced (5 s leeway): a correctly signed token without exp is refused with 401, as is an expired one. iss and aud are not checked. Only RS256 is accepted, which is what authn signs; every other algorithm, including RS384, RS512, RSA-PSS, ECDSA, HMAC and none, is refused. A token that is expired or invalid answers 401; a key that cannot be fetched or is unknown answers 503. Checked first when both a header and a cookie are present."
       },
       "sessionCookie": {
         "type": "apiKey",

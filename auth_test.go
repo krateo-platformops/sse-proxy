@@ -154,7 +154,7 @@ func TestRequireBearer_Enabled(t *testing.T) {
 }
 
 // A correctly signed token without exp never expires, so it is refused with 401 on every
-// protected route (plumbing jwtutil v1.143.0 requires exp). The control in the same test is the
+// protected route (plumbing jwtutil requires exp since v1.143.0). The control in the same test is the
 // same token, signed by the same key with the same claims, but with a future exp: it gets past the
 // bearer check, so the 401 is the missing exp and not the key, the kid, the route or the identity.
 func TestRouter_TokenWithoutExpIsRefused(t *testing.T) {
@@ -233,8 +233,8 @@ func TestRouter_AcceptedSigningAlgorithms(t *testing.T) {
 		accepted bool
 	}{
 		{"RS256", jwt.SigningMethodRS256, testPrivateKey, true},
-		{"RS384", jwt.SigningMethodRS384, testPrivateKey, true},
-		{"RS512", jwt.SigningMethodRS512, testPrivateKey, true},
+		{"RS384", jwt.SigningMethodRS384, testPrivateKey, false},
+		{"RS512", jwt.SigningMethodRS512, testPrivateKey, false},
 		{"PS256", jwt.SigningMethodPS256, testPrivateKey, false},
 		{"ES256", jwt.SigningMethodES256, ec, false},
 		{"HS256", jwt.SigningMethodHS256, []byte("not-the-rsa-key"), false},
