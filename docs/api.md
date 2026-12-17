@@ -9,7 +9,7 @@ timestamp: 2026-11-21T00:00:00Z
 
 # API
 
-sse-proxy owns **no CRDs** and exposes three HTTP endpoints (`main.go`). All payload
+sse-proxy owns **no CRDs** and exposes these HTTP endpoints (`main.go`): `/events`, `/audit`, `/notifications`, `/health` and `/openapi.json`. All payload
 shapes mirror the frontend's `SSEK8sEvent` TypeScript interface.
 
 ## `GET /events` — JSON snapshot
@@ -112,6 +112,15 @@ Either way a client reconnects with a current token, which is validated and scop
 The stream carries live events only and has no resume, so a client that must not miss
 events backfills the gap with `GET /events?window=<gap>` and de-duplicates by
 `metadata.uid`.
+
+## `GET /openapi.json`
+
+An OpenAPI 3.1 description of every route above, with parameters, response shapes, the
+`text/event-stream` framing of `/notifications` and the security each route enforces. It is
+unauthenticated, like `/health`, so a client can discover the API before it holds a token.
+The document is the `openAPIDocumentTemplate` constant in `openapi.go`; `openapi_test.go` fails
+when it and the routes `buildMux` registers differ, or when a route's declared security
+differs from whether it sits behind `requireBearer`. Change a route and the document together.
 
 ## `GET /health`
 

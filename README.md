@@ -36,6 +36,19 @@ Everything is env vars — see [docs/configuration.md](docs/configuration.md). M
 | `URL_AUTHN` | authn in `krateo-system` | authn's base URL; the JWKS public-key set is derived from it and used to verify caller JWTs (RS256). Auth is **mandatory** — there is no open/pass-through mode. If `URL_AUTHN` and `JWT_JWKS_URL` are **both** empty the proxy refuses to start (fail-closed); for a local dev harness point them at a fake JWKS server |
 | `RBAC_SCOPING_ENABLED` | `false` | opt-in server-side per-tenant namespace scoping (requires the JWKS source to resolve; on `main`, not yet in a published image) |
 
+## OpenAPI
+
+`GET /openapi.json` returns an OpenAPI 3.1 description of every route: `/events`, `/audit`,
+`/notifications` (a `text/event-stream`), `/health` and the document itself, with their
+parameters, response shapes and the authentication each one enforces. The document needs no
+credentials; every route but `/health` and `/openapi.json` takes an authn-issued RS256 JWT as
+`Authorization: Bearer <jwt>` or in the session cookie. `openapi_test.go` fails when the
+registered routes and the document differ.
+
+```sh
+curl -s http://<sse-proxy>/openapi.json | jq '.paths | keys'
+```
+
 ## Examples
 
 - [examples/events-snapshot](examples/events-snapshot) — fetch the recent-events JSON
