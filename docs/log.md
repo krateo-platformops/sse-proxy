@@ -11,6 +11,28 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-17 — a token without `exp` is refused (plumbing v1.102.0 → v1.143.0)
+plumbing's shared validator (`jwtutil.ValidateClaimsWithKeySource`, and `Validate` and
+`ValidateWithKeySource`) now refuses a correctly signed token that carries no `exp` claim, as
+`ErrTokenInvalid`, which this service answers with 401. Until now such a token was accepted: it
+never expires, and a `/notifications` stream opened with one ran until the client closed it.
+authn always sets `exp`, so no token it issues is affected; a hand-signed token without `exp`
+that worked before gets 401 now.
+
+What changed in this repo: the plumbing pin; `requireBearer` also refuses a verified token whose
+`ExpiresAt` is nil, a check that cannot fire with this plumbing and keeps a stream from going
+unbounded if a later one stopped requiring `exp`; `handleSSE` always ends the stream at the
+token's expiry, and refuses (401) a request that reaches it without one; the OpenAPI
+`bearerAuth` description and the docs say so. The other 40 plumbing releases changed nothing this
+service calls: of the three plumbing packages it uses (`jwtutil`, `http/response`, `dialguard`
+through the JWKS client), only `jwtutil`'s `validate.go` and `create.go` differ. Tests:
+`TestRouter_TokenWithoutExpIsRefused` (every protected route, with a future-`exp` control),
+`TestValidate_RefusesATokenWithoutExp`, `TestRequireBearer_RefusesATokenWithoutExp`,
+`TestNotifications_RefusedWithoutATokenExpiry` and `TestRouter_AcceptedSigningAlgorithms` (RS256, RS384
+and RS512 accepted; PS256, ES256, HS256 and none refused); tests that minted an expired token with a negative
+`CreateToken` duration now sign one with a past `exp` directly, since `CreateToken` refuses a
+duration of zero or less.
+
 ## 2026-11-21 — 1.6.0: a stream ends with its token and follows its caller's RBAC
 A `/notifications` stream was authorized once, at connect, and then kept that authorization for as
 long as it stayed open: past the token's expiry, and past a revoked namespace, until the client

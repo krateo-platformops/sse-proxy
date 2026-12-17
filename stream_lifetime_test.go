@@ -153,13 +153,13 @@ func mutableKubeAPI(t *testing.T, allowTeamB, failing *atomic.Bool) *httptest.Se
 	return srv
 }
 
-// aliceStream opens /notifications as alice straight on handleSSE (identity already verified, no
-// token expiry), with a scoper whose cache TTL is ttl.
+// aliceStream opens /notifications as alice straight on handleSSE (identity already verified, a
+// token that expires in an hour), with a scoper whose cache TTL is ttl.
 func aliceStream(t *testing.T, h *hub, scoper *rbacScoper) (*streamRecorder, <-chan struct{}, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	r := httptest.NewRequest(http.MethodGet, "/notifications", nil)
-	r = r.WithContext(withUserInfo(ctx, jwtutil.UserInfo{Username: "alice"}))
+	r = r.WithContext(withTokenExpiry(withUserInfo(ctx, jwtutil.UserInfo{Username: "alice"}), time.Now().Add(time.Hour)))
 	w, done := serveStream(handleSSE(h, scoper), r)
 	waitFor(t, "the stream to register", 2*time.Second, func() bool { return h.count() == 1 })
 	t.Cleanup(func() { cancel(); <-done })
@@ -252,5 +252,21 @@ func TestRequireBearer_CarriesTokenExpiry(t *testing.T) {
 	}
 	if d := time.Until(got); d < 59*time.Minute || d > 61*time.Minute {
 		t.Fatalf("token expiry is %s from now, want about an hour", d)
+	}
+}
+
+// handleSSE called without the expiry requireBearer sets is not served: no stream may be left that
+// nothing ends. (Through the router this cannot happen; see TestRequireBearer_RefusesATokenWithoutExp.)
+func TestNotifications_RefusedWithoutATokenExpiry(t *testing.T) {
+	h := newHub()
+	r := httptest.NewRequest(http.MethodGet, "/notifications", nil)
+	r = r.WithContext(withUserInfo(r.Context(), jwtutil.UserInfo{Username: "alice"}))
+	w, done := serveStream(handleSSE(h, nil), r)
+	<-done
+	if w.code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.code)
+	}
+	if h.count() != 0 {
+		t.Fatalf("a client was registered on a stream that was refused")
 	}
 }

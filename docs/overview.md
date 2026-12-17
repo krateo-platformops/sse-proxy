@@ -78,7 +78,8 @@ resolved by the token's `kid` from authn's **JWKS** endpoint
 authn signs with its RSA private key and publishes the matching public key set, so the
 proxy holds **no shared secret** and key rotation needs no redeploy. Only RS256 is
 accepted â€” a token offering HMAC is rejected before the key is consulted, so algorithm
-confusion is impossible. Every path takes the token from the `Authorization` header or
+confusion is impossible. The token must carry an `exp`, enforced with a 5 s leeway: a correctly
+signed token without one never expires, and is refused with a 401. Every path takes the token from the `Authorization` header or
 the session cookie (`krateo-session` by default). A token in the query string is refused,
 even alongside valid credentials, because a URL reaches access logs and spans. CORS
 preflights are answered before authentication (`cors.go`), allowing `Authorization` and
@@ -91,7 +92,7 @@ so the key source is normally always built. If a JWKS source can't be resolved â
 (fatal error at startup, logged as `auth ENFORCED (RS256/JWKS, mandatory)`); it will
 never serve unauthenticated (`auth.go`). For a local dev harness, point `URL_AUTHN` /
 `JWT_JWKS_URL` at a fake JWKS server instead of trying to disable auth. A token fault
-(expired/invalid) is a **401**; an unreachable JWKS endpoint or unknown `kid` is a
+(expired, invalid, or without `exp`) is a **401**; an unreachable JWKS endpoint or unknown `kid` is a
 transient **503** that says nothing about the token. Each 503 is logged as a WARN with the
 reason (`jwks_unavailable` or `unknown_kid`) and the `kid`, never the token, at most once a
 minute per reason.

@@ -72,8 +72,10 @@ func withTokenExpiry(ctx context.Context, exp time.Time) context.Context {
 	return context.WithValue(ctx, tokenExpiryCtxKey{}, exp)
 }
 
-// tokenExpiryFrom returns the verified token's expiry. ok is false when the token carried no exp,
-// which plumbing accepts; such a stream is bounded only by the caller.
+// tokenExpiryFrom returns the verified token's expiry. ok is false only on a context that did not
+// come through requireBearer: the validator refuses a token without exp, and requireBearer sets the
+// expiry on every request it lets through. handleSSE refuses such a context rather than serve a
+// stream nothing bounds.
 func tokenExpiryFrom(ctx context.Context) (time.Time, bool) {
 	exp, ok := ctx.Value(tokenExpiryCtxKey{}).(time.Time)
 	return exp, ok
@@ -196,7 +198,7 @@ func (a authConfig) tokenFromRequestHeaderOrCookie(r *http.Request) (string, boo
 
 // validate verifies the token exactly as snowplow does: stateless RS256
 // signature verification, resolving authn's public key by the token's "kid"
-// through the JWKS key source (5s leeway, exp enforced; iss/aud not checked).
+// through the JWKS key source (exp required and enforced with a 5s leeway; iss/aud not checked).
 // The returned UserInfo carries the username + groups from the verified claims,
 // and kid is the "kid" the token asked the key source for ("" when the token
 // has none, or was refused before a key was looked up).
@@ -356,10 +358,15 @@ func (a authConfig) requireBearer(next http.HandlerFunc) http.HandlerFunc {
 			a.writeAuthError(w, r, kid, err)
 			return
 		}
-		ctx := withUserInfo(r.Context(), claims.UserInfo)
-		if claims.ExpiresAt != nil {
-			ctx = withTokenExpiry(ctx, claims.ExpiresAt.Time)
+		// plumbing refuses a token without exp, so ExpiresAt is set here. Checked anyway, and
+		// refused, because the expiry bounds every stream: if a later plumbing let such a token
+		// through, a stream that nothing ends is worse than a 401.
+		if claims.ExpiresAt == nil {
+			_ = response.Unauthorized(w, jwtutil.ErrTokenInvalid)
+			return
 		}
+		ctx := withUserInfo(r.Context(), claims.UserInfo)
+		ctx = withTokenExpiry(ctx, claims.ExpiresAt.Time)
 		next(w, r.WithContext(ctx))
 	}
 }

@@ -166,7 +166,7 @@ func TestRequireBearer_KeyLogIsRateLimitedPerReason(t *testing.T) {
 func TestRequireBearer_TokenFaultsDoNotLogKeyWarn(t *testing.T) {
 	logs := captureLogs(t)
 	a := testAuthConfig()
-	for _, tok := range []string{mint(t, -time.Hour), "not.a.jwt"} {
+	for _, tok := range []string{mintExpired(t), "not.a.jwt"} {
 		if w := serveWithToken(a, tok); w.Code != http.StatusUnauthorized {
 			t.Fatalf("status %d, want 401", w.Code)
 		}

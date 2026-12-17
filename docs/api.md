@@ -100,7 +100,8 @@ allows while it is open:
 
 - **It ends when its token expires.** At the token's `exp` the server writes
   `: token expired` and closes the stream, so a stream never outlives the token it was
-  opened with. A token without `exp` leaves the client to end the stream.
+  opened with. Every token that gets here carries an `exp`: a token without one is refused
+  with 401 before any stream opens.
 - **With RBAC scoping on, its scope is re-resolved** every `RBAC_SCOPING_CACHE_TTL`
   (60 s) and replaces the connect-time scope, checked when the hub queues a message and
   again when the stream writes it. A namespace the caller has lost stops arriving within
@@ -157,7 +158,7 @@ reconstructs the shape from the flattened ClickHouse row.
 
 | Condition | Response |
 |---|---|
-| missing/invalid/expired JWT (auth on) | `401` (plumbing error shape; no token material echoed) |
+| missing/invalid/expired JWT, or a correctly signed one without an `exp` claim (auth on) | `401` (plumbing error shape; no token material echoed) |
 | authn's signing key unavailable (JWKS unreachable, or no key for the token's `kid`) | `503`, and a WARN `token signing key unavailable; answered 503` with `reason` (`jwks_unavailable` or `unknown_kid`) and the `kid`, at most once a minute per reason with a suppressed count. The token is never logged |
 | malformed `composition_id` or `window` | `400` |
 | `/events` deadline (`EVENTS_QUERY_TIMEOUT`, or `EVENTS_REQUEST_TIMEOUT` during scope resolution) | `200` with `X-Events-Status: partial` or `timeout` (above); `timeout` with `[]` when the scope was not resolved in time |
