@@ -43,7 +43,8 @@ allowed to change settings (`readonly` 0 or 2); a `readonly=1` user refuses thes
 Validation is stateless **RS256** against authn's **public** key, resolved by the
 token's `kid` from authn's **JWKS** endpoint — the proxy holds no shared secret, and
 key rotation needs no redeploy (mirrors snowplow). Only RS256 is accepted (HMAC tokens
-are rejected, so algorithm confusion is impossible). Auth is **mandatory** — there is
+are rejected, so algorithm confusion is impossible). The token must carry an `exp` (a
+correctly signed token without one is a 401); it is enforced with a 5 s leeway. Auth is **mandatory** — there is
 no open/pass-through mode. `URL_AUTHN` has a cluster-internal default, so a JWKS source
 is normally always resolved; if **both** `URL_AUTHN` and `JWT_JWKS_URL` are empty the
 proxy **refuses to start** (fatal error, logged as `auth ENFORCED (RS256/JWKS,

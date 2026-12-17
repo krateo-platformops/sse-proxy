@@ -26,7 +26,8 @@
 // derived from Kubernetes RBAC (SubjectAccessReview) and injected as a
 // mandatory filter into the ClickHouse query and the SSE fan-out; see rbac.go.
 // The only external dependency is the krateo plumbing JWT helper
-// (github.com/krateo-platformops/plumbing) plus its golang-jwt transitive; the
+// (github.com/krateo-platformops/plumbing) plus its golang-jwt transitive (which the
+// tests also use directly, to sign tokens authn would never issue); the
 // ClickHouse polling + SSE hub + K8s API client remain pure standard library.
 package main
 
@@ -1257,6 +1258,15 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 			return
 		}
 
+		// The token's expiry ends the stream (below). requireBearer sets it on every request it
+		// lets through, because the validator refuses a token without exp; a request without it
+		// did not come through requireBearer, and a stream that nothing ends is not served.
+		exp, ok := tokenExpiryFrom(r.Context())
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
 		// Resolve the caller's RBAC namespace scope BEFORE upgrading to a
 		// stream; fail closed when it cannot be established. The scope is
 		// re-resolved while the stream is open (rescope below).
@@ -1307,14 +1317,10 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 		// may still see:
 		//
 		// expired: the stream ends when the token it was opened with expires, so it never outlives
-		// that token. The client reconnects with a fresh one, which is validated again. A token
-		// without exp (plumbing accepts it) leaves only the caller to end the stream.
-		var expired <-chan time.Time
-		if exp, ok := tokenExpiryFrom(r.Context()); ok {
-			t := time.NewTimer(time.Until(exp))
-			defer t.Stop()
-			expired = t.C
-		}
+		// that token. The client reconnects with a fresh one, which is validated again.
+		expiry := time.NewTimer(time.Until(exp))
+		defer expiry.Stop()
+		expired := expiry.C
 		// rescope: with RBAC scoping on, the caller's scope is resolved again every cache TTL and
 		// replaces the connect-time one, so a namespace the caller lost stops arriving within at
 		// most twice the TTL (the scoper may serve a cache entry up to one TTL old), instead of at
