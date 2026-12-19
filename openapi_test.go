@@ -7,15 +7,18 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // openAPISpec fetches the document through the real router, as a client would.
 func openAPISpec(t *testing.T) map[string]any {
 	t.Helper()
 	w := httptest.NewRecorder()
-	testRouter().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/openapi.json", nil))
+	req := httptest.NewRequest(http.MethodGet, "/openapi.json", nil)
+	req.Header.Set("Authorization", "Bearer "+mint(t, time.Hour))
+	testRouter().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Fatalf("GET /openapi.json = %d, want 200 and no credentials: %s", w.Code, w.Body.String())
+		t.Fatalf("GET /openapi.json with a valid token = %d, want 200: %s", w.Code, w.Body.String())
 	}
 	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type = %q, want application/json", ct)
@@ -125,4 +128,18 @@ func TestOpenAPI_RefsResolve(t *testing.T) {
 		}
 	}
 	walk(doc)
+}
+
+// TestOpenAPI_DocumentNeedsAToken: the document is served to an authenticated caller only.
+// The control is the same request with a valid token, which openAPISpec makes and requires
+// to answer 200.
+func TestOpenAPI_DocumentNeedsAToken(t *testing.T) {
+	_ = openAPISpec(t) // control: 200 with a token
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		w := httptest.NewRecorder()
+		testRouter().ServeHTTP(w, httptest.NewRequest(method, "/openapi.json", nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("anonymous %s /openapi.json = %d, want 401", method, w.Code)
+		}
+	}
 }

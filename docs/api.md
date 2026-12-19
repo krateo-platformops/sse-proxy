@@ -117,8 +117,8 @@ events backfills the gap with `GET /events?window=<gap>` and de-duplicates by
 ## `GET /openapi.json`
 
 An OpenAPI 3.1 description of every route above, with parameters, response shapes, the
-`text/event-stream` framing of `/notifications` and the security each route enforces. It is
-unauthenticated, like `/health`, so a client can discover the API before it holds a token.
+`text/event-stream` framing of `/notifications` and the security each route enforces. It takes
+the same token as the data routes: an anonymous request answers 401. Only `/health` is open.
 The document is the `openAPIDocumentTemplate` constant in `openapi.go`; `openapi_test.go` fails
 when it and the routes `buildMux` registers differ, or when a route's declared security
 differs from whether it sits behind `requireBearer`. Change a route and the document together.

@@ -97,10 +97,11 @@ const openAPIDocumentTemplate = `{
       "get": {
         "operationId": "getOpenAPI",
         "summary": "This OpenAPI 3.1 description",
-        "description": "Unauthenticated, so a client can discover the API before it holds a token.",
-        "security": [],
+        "description": "Authenticated like every route but /health: the document is served to a caller with a valid token only.",
         "responses": {
-          "200": { "description": "The OpenAPI document.", "content": { "application/json": { "schema": { "type": "object" } } } }
+          "200": { "description": "The OpenAPI document.", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/KeyUnavailable" }
         }
       }
     }

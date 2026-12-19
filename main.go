@@ -1390,9 +1390,10 @@ type routeInfo struct {
 }
 
 // buildMux registers every route and returns the mux with the table of what it registered.
-// Each endpoint except /health and /openapi.json takes the JWT in the Authorization header
-// or the session cookie. /health stays unauthenticated for k8s probes, and /openapi.json
-// so a client can discover the API before it holds a token.
+// Each endpoint except /health takes the JWT in the Authorization header or the session
+// cookie, /openapi.json included: the service is usually published under one hostname for
+// every path, and nothing but the probe endpoint is served to an anonymous caller.
+// /health stays unauthenticated for k8s probes.
 func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, auditScoper *rbacScoper) (*http.ServeMux, []routeInfo) {
 	mux := http.NewServeMux()
 	var routes []routeInfo
@@ -1413,7 +1414,7 @@ func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, 
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, "ok")
 	})
-	open("/openapi.json", handleOpenAPI)
+	protected("/openapi.json", handleOpenAPI)
 	return mux, routes
 }
 

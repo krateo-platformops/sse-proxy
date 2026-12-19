@@ -11,6 +11,14 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-19 — `/openapi.json` needs a token
+The OpenAPI document was served without credentials in 1.7.0 and 1.8.0. The service is usually
+published under one hostname with a route that forwards every path, so the document became
+reachable by anyone who could reach `/events`' hostname. It now sits behind the same bearer
+check as the data routes: an anonymous `GET` or `HEAD` answers 401, and only `/health` is open.
+A client that read the document anonymously must send its token. Test:
+`TestOpenAPI_DocumentNeedsAToken`, with the authenticated fetch as its control.
+
 ## 2026-12-17 — a token without `exp` is refused, and only RS256 is accepted (plumbing v1.102.0 → v1.144.0)
 plumbing's shared validator (`jwtutil.ValidateClaimsWithKeySource`, and `Validate` and
 `ValidateWithKeySource`) now refuses a correctly signed token that carries no `exp` claim, as
