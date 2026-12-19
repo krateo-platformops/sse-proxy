@@ -1413,7 +1413,7 @@ func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, 
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, "ok")
 	})
-	open("/openapi.json", handleOpenAPI)
+	protected("/openapi.json", handleOpenAPI)
 	return mux, routes
 }
 

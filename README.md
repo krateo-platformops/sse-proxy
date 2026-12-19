@@ -40,13 +40,13 @@ Everything is env vars — see [docs/configuration.md](docs/configuration.md). M
 
 `GET /openapi.json` returns an OpenAPI 3.1 description of every route: `/events`, `/audit`,
 `/notifications` (a `text/event-stream`), `/health` and the document itself, with their
-parameters, response shapes and the authentication each one enforces. The document needs no
-credentials; every route but `/health` and `/openapi.json` takes an authn-issued RS256 JWT as
-`Authorization: Bearer <jwt>` or in the session cookie. `openapi_test.go` fails when the
+parameters, response shapes and the authentication each one enforces. Every route but `/health`,
+the document included, takes an authn-issued RS256 JWT as `Authorization: Bearer <jwt>` or in
+the session cookie. `openapi_test.go` fails when the
 registered routes and the document differ.
 
 ```sh
-curl -s http://<sse-proxy>/openapi.json | jq '.paths | keys'
+curl -s -H "Authorization: Bearer $TOKEN" http://<sse-proxy>/openapi.json | jq '.paths | keys'
 ```
 
 ## Examples
