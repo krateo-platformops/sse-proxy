@@ -61,6 +61,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -96,6 +97,12 @@ const (
 	envAuditScopingVerb     = "AUDIT_SCOPING_VERB"
 	envAuditScopingResource = "AUDIT_SCOPING_RESOURCE"
 	envAuditScopingAPIGroup = "AUDIT_SCOPING_APIGROUP"
+	// envNamespaceSince sets the date a namespace's records are visible from, for the namespaces named in it: a JSON
+	// object from namespace to RFC3339 time in UTC to the second ("2026-12-01T00:00:00Z"), for example to restore
+	// a cluster or to make an exception. It comes from the chart's values and never from the namespace object,
+	// which somebody with rights in the namespace may be able to edit. A key that is not a namespace name, or a
+	// value that is not such a time, stops the proxy at start.
+	envNamespaceSince = "NAMESPACE_SINCE"
 	// envKubeAPIURL overrides the in-cluster API endpoint (tests / local runs).
 	envKubeAPIURL = "KUBERNETES_API_URL"
 
@@ -124,27 +131,51 @@ const (
 // nsScope – the resolved authorization scope of one caller.
 // ---------------------------------------------------------------------------
 
-// nsScope is the set of namespaces a caller may observe. A nil *nsScope means
-// "scoping disabled" (unrestricted); allowAll marks callers whose RBAC allows
-// the check cluster-wide (org/fleet admins).
+// nsScope is the set of namespaces a caller may observe, each from a point in time. A nil *nsScope
+// means "scoping disabled" (unrestricted); allowAll marks callers whose RBAC allows the check
+// cluster-wide (org/fleet admins).
+//
+// A tenant sees audit records and events from the creation of its namespace onwards.
 type nsScope struct {
 	allowAll   bool
-	namespaces []string // sorted, deduplicated
+	namespaces []string // the namespaces RBAC permits, sorted, deduplicated: what X-Krateo-Event-Scope lists
+	// since maps a namespace to the unix second from which its records are visible. A permitted
+	// namespace WITHOUT an entry is left out of every answer (fail closed): its start is neither readable
+	// from the namespace object nor configured. Built by resolve, from the object that exists now.
+	since map[string]int64
 }
 
-// allows reports whether events from the given namespace may be shown to this
-// caller. Cluster-scoped events carry an empty namespace and are only visible
-// to unscoped/allowAll callers — a tenant-scoped caller never sees them.
-func (s *nsScope) allows(ns string) bool {
+// allows reports whether an event of the given namespace, recorded at the unix second ts, may be
+// shown to this caller. Cluster-scoped events carry an empty namespace and are only visible to
+// unscoped/allowAll callers -- a tenant-scoped caller never sees them. A namespace with no start
+// (see nsScope.since) is never allowed.
+func (s *nsScope) allows(ns string, ts int64) bool {
 	if s == nil || s.allowAll {
 		return true
 	}
-	for _, n := range s.namespaces {
-		if n == ns {
-			return true
+	from, ok := s.since[ns]
+	return ok && ts >= from
+}
+
+// windows returns the namespaces a query may name and, in the same order, the unix second each
+// is visible from: the permitted namespaces that have a start, sorted by name.
+func (s *nsScope) windows() (names []string, froms []int64) {
+	for _, ns := range s.namespaces {
+		if from, ok := s.since[ns]; ok {
+			names = append(names, ns)
+			froms = append(froms, from)
 		}
 	}
-	return false
+	return names, froms
+}
+
+// nothingVisible reports a restricted scope with no namespace a query could name: no query is made.
+func (s *nsScope) nothingVisible() bool {
+	if !s.restricted() {
+		return false
+	}
+	names, _ := s.windows()
+	return len(names) == 0
 }
 
 // scopeHeaderName announces the caller's resolved scope at CONNECT time, so a browser can
@@ -206,6 +237,15 @@ func clickhouseArrayParam(namespaces []string) (string, error) {
 		quoted = append(quoted, "'"+ns+"'")
 	}
 	return "[" + strings.Join(quoted, ",") + "]", nil
+}
+
+// clickhouseInt64ArrayParam serializes unix seconds as a ClickHouse Array(Int64) literal for param_<name>.
+func clickhouseInt64ArrayParam(v []int64) string {
+	parts := make([]string, 0, len(v))
+	for _, n := range v {
+		parts = append(parts, strconv.FormatInt(n, 10))
+	}
+	return "[" + strings.Join(parts, ",") + "]"
 }
 
 // ---------------------------------------------------------------------------
@@ -360,14 +400,21 @@ func (k *kubeClient) subjectAccessReview(ctx context.Context, user string, group
 	return res.Status.Allowed, nil
 }
 
-// listNamespaces returns every namespace name in the cluster (paginated).
-func (k *kubeClient) listNamespaces(ctx context.Context) (names []string, err error) {
+// nsInfo is one namespace as the API lists it: its name and when the object was created. created is the zero
+// time when the object carries none, or one that does not parse.
+type nsInfo struct {
+	name    string
+	created time.Time
+}
+
+// listNamespaces returns every namespace in the cluster (paginated) with its creation time.
+func (k *kubeClient) listNamespaces(ctx context.Context) (all []nsInfo, err error) {
 	ctx, span := startSpan(ctx, "kube.list_namespaces", trace.WithSpanKind(trace.SpanKindClient))
 	pages := 0
 	defer func() {
 		span.SetAttributes(attribute.Int("sse_proxy.kube.pages", pages))
 		if err == nil {
-			span.SetAttributes(attribute.Int("sse_proxy.rbac.namespaces.listed", len(names)))
+			span.SetAttributes(attribute.Int("sse_proxy.rbac.namespaces.listed", len(all)))
 		}
 		endSpan(ctx, span, err)
 	}()
@@ -388,7 +435,8 @@ func (k *kubeClient) listNamespaces(ctx context.Context) (names []string, err er
 			} `json:"metadata"`
 			Items []struct {
 				Metadata struct {
-					Name string `json:"name"`
+					Name              string `json:"name"`
+					CreationTimestamp string `json:"creationTimestamp"`
 				} `json:"metadata"`
 			} `json:"items"`
 		}
@@ -396,11 +444,15 @@ func (k *kubeClient) listNamespaces(ctx context.Context) (names []string, err er
 			return nil, fmt.Errorf("decode namespace list: %w", err)
 		}
 		for _, it := range list.Items {
-			names = append(names, it.Metadata.Name)
+			created, perr := time.Parse(time.RFC3339, it.Metadata.CreationTimestamp)
+			if perr != nil {
+				created = time.Time{}
+			}
+			all = append(all, nsInfo{name: it.Metadata.Name, created: created})
 		}
 		cont = list.Metadata.Continue
 		if cont == "" {
-			return names, nil
+			return all, nil
 		}
 	}
 }
@@ -432,6 +484,10 @@ type rbacScoper struct {
 	apiGroup string
 	resource string
 	ttl      time.Duration
+	// since holds the administrators' dates (unix seconds) per namespace, from NAMESPACE_SINCE. A namespace
+	// listed here is visible from that date, whatever its object says; any other from its creation minus
+	// creationSlack. Nil means none are configured.
+	since map[string]int64
 	// resolveTimeout bounds one shared resolution. Zero means
 	// defaultScopeResolveTimeout.
 	resolveTimeout time.Duration
@@ -462,14 +518,57 @@ func loadRBACScoper() (*rbacScoper, error) {
 		}
 		ttl = d
 	}
+	since, err := parseNamespaceSince(getEnv(envNamespaceSince, ""))
+	if err != nil {
+		return nil, err
+	}
 	return &rbacScoper{
 		kube:     kube,
 		verb:     getEnv(envRBACScopingVerb, defaultScopingVerb),
 		apiGroup: getEnv(envRBACScopingAPIGroup, ""),
 		resource: getEnv(envRBACScopingResource, defaultScopingResource),
 		ttl:      ttl,
+		since:    since,
 		cache:    make(map[string]scopeEntry),
 	}, nil
+}
+
+// creationSlack is how far before a namespace's creation its records are still visible, for the clock difference
+// between the nodes that stamped them and the API server that stamped the namespace.
+const creationSlack = 5 * time.Second
+
+var sinceTimeRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`)
+
+// parseNamespaceSince reads NAMESPACE_SINCE. Empty means none. Anything malformed is an error, never ignored.
+func parseNamespaceSince(raw string) (map[string]int64, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var in map[string]string
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		return nil, fmt.Errorf("invalid %s: not a JSON object of namespace to time: %w", envNamespaceSince, err)
+	}
+	out := make(map[string]int64, len(in))
+	for ns, v := range in {
+		if !dnsLabelRe.MatchString(ns) {
+			return nil, fmt.Errorf("invalid %s: %q is not a namespace name", envNamespaceSince, ns)
+		}
+		if !sinceTimeRe.MatchString(v) {
+			return nil, fmt.Errorf("invalid %s: the time for %q must look like 2026-12-01T00:00:00Z", envNamespaceSince, ns)
+		}
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s: the time for %q: %w", envNamespaceSince, ns, err)
+		}
+		if t.After(time.Now()) {
+			// A date still to come would hide every record of the namespace without a word.
+			return nil, fmt.Errorf("invalid %s: the time for %q is in the future", envNamespaceSince, ns)
+		}
+		out[ns] = t.Unix()
+	}
+	return out, nil
 }
 
 // loadAuditScoper returns the scoper that /audit must use.
@@ -518,6 +617,7 @@ func loadAuditScoper(events *rbacScoper) *rbacScoper {
 		apiGroup: apiGroup,
 		resource: resource,
 		ttl:      events.ttl,
+		since:    events.since,
 		cache:    make(map[string]scopeEntry),
 	}
 }
@@ -660,9 +760,26 @@ func (s *rbacScoper) resolve(ctx context.Context, u jwtutil.UserInfo) (*nsScope,
 		return &nsScope{allowAll: true}, nil
 	}
 
-	namespaces, err := s.kube.listNamespaces(ctx)
+	listed, err := s.kube.listNamespaces(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// One entry per name. A name listed twice (it cannot be, the API names a namespace once) never has the
+	// earlier time win silently: the later one stands, and a name with an unreadable time on either entry
+	// stays unreadable, so it is left out.
+	namespaces := make([]string, 0, len(listed))
+	created := make(map[string]time.Time, len(listed))
+	for _, n := range listed {
+		prev, seen := created[n.name]
+		switch {
+		case !seen:
+			namespaces = append(namespaces, n.name)
+			created[n.name] = n.created
+		case prev.IsZero() || n.created.IsZero():
+			created[n.name] = time.Time{}
+		case n.created.After(prev):
+			created[n.name] = n.created
+		}
 	}
 	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("sse_proxy.rbac.namespaces.checked", len(namespaces)))
 
@@ -698,7 +815,20 @@ func (s *rbacScoper) resolve(ctx context.Context, u jwtutil.UserInfo) (*nsScope,
 		return nil, firstErr // fail closed: a partial answer must never widen access
 	}
 	sort.Strings(allowed)
-	return &nsScope{namespaces: allowed}, nil
+	// Each namespace is visible from the configured date, else from its creation minus creationSlack, read from
+	// the object listed just now. One with neither stays without a start and is left out.
+	//
+	// A scope keeps the starts it was resolved with until it expires (at most the scope TTL plus one
+	// resolution). Nothing is merged across resolutions, so the next one reads every namespace as it is listed then.
+	since := make(map[string]int64, len(allowed))
+	for _, ns := range allowed {
+		if from, ok := s.since[ns]; ok {
+			since[ns] = from
+		} else if c := created[ns]; !c.IsZero() {
+			since[ns] = c.Add(-creationSlack).Unix()
+		}
+	}
+	return &nsScope{namespaces: allowed, since: since}, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -778,4 +908,17 @@ func (s *rbacScoper) logStatus() {
 		slog.String("apiGroup", s.apiGroup),
 		slog.String("cache_ttl", s.ttl.String()),
 	)
+	// One line per namespace with a configured start: such a date outlives its namespace, so a reader of the
+	// log can see which exceptions are in force and from when.
+	names := make([]string, 0, len(s.since))
+	for ns := range s.since {
+		names = append(names, ns)
+	}
+	sort.Strings(names)
+	for _, ns := range names {
+		slogInfo("sse-proxy", "namespace start configured: its records are visible from this time, whatever its creation time ("+envNamespaceSince+")",
+			slog.String("namespace", ns),
+			slog.String("since", time.Unix(s.since[ns], 0).UTC().Format(time.RFC3339)),
+		)
+	}
 }

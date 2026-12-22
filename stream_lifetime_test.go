@@ -127,8 +127,8 @@ func mutableKubeAPI(t *testing.T, allowTeamB, failing *atomic.Bool) *httptest.Se
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{
-			{"metadata": map[string]any{"name": "team-a"}},
-			{"metadata": map[string]any{"name": "team-b"}},
+			{"metadata": map[string]any{"name": "team-a", "creationTimestamp": testCreated}},
+			{"metadata": map[string]any{"name": "team-b", "creationTimestamp": testCreated}},
 		}})
 	})
 	mux.HandleFunc("/apis/authorization.k8s.io/v1/subjectaccessreviews", func(w http.ResponseWriter, r *http.Request) {
@@ -226,7 +226,7 @@ func TestNotifications_QueuedMessageOutsideNarrowedScopeIsNotWritten(t *testing.
 	}
 	h.mu.RUnlock()
 	// The hub queued this while team-b was allowed; the scope narrows before the stream writes it.
-	c.scope.Store(&nsScope{namespaces: []string{"team-a"}})
+	c.scope.Store(testScope("team-a"))
 	c.ch <- sseMessage{topic: globalTopic, data: []byte(`"queued-b"`), namespace: "team-b"}
 	c.ch <- sseMessage{topic: globalTopic, data: []byte(`"queued-a"`), namespace: "team-a"}
 	waitFor(t, "the queued team-a event", 2*time.Second, func() bool {

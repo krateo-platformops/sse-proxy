@@ -71,7 +71,7 @@ func TestBuildEventsQuery_AlwaysTimeBounded(t *testing.T) {
 			t.Fatalf("since=%d must be refused: every /events query is time-bounded", since)
 		}
 	}
-	scoped := &nsScope{namespaces: []string{"team-a"}}
+	scoped := testScope("team-a")
 	cid := "composition_id=1b4e28ba-2fa1-11d2-883f-0016d3cca427"
 	for name, tc := range map[string]struct {
 		q     url.Values
@@ -128,7 +128,7 @@ func TestBuildEventsQuery_WindowUsesPrimaryKeyColumn(t *testing.T) {
 // the JSON predicate and a scoped caller receives events about cluster-scoped
 // objects filed in a namespace they can read.
 func TestBuildEventsQuery_ScopedNamespacePredicateIsPrunableAndExact(t *testing.T) {
-	q, params, err := buildEventsQuery(url.Values{}, &nsScope{namespaces: []string{"team-a"}}, testSince)
+	q, params, err := buildEventsQuery(url.Values{}, testScope("team-a"), testSince)
 	if err != nil {
 		t.Fatal(err)
 	}

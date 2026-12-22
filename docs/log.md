@@ -11,6 +11,14 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-22 — a tenant sees audit records and events from the creation of its namespace onwards
+With RBAC scoping on, a caller who is not allowed everywhere sees the records of each permitted
+namespace from that namespace's creation (minus 5 seconds for clock differences) onwards, on
+`/audit`, `/events` and the `/notifications` stream. A namespace whose creation time cannot be read
+is left out. `NAMESPACE_SINCE` sets a different start for named namespaces. A caller allowed
+everywhere is unchanged. `X-Krateo-Event-Scope` is unchanged. The scope is built again at every
+resolution (`RBAC_SCOPING_CACHE_TTL`), from the namespace objects listed at that moment.
+
 ## 2026-12-19 — `/openapi.json` needs a token
 The OpenAPI document was served without credentials in 1.7.0 and 1.8.0. The service is usually
 published under one hostname with a route that forwards every path, so the document became

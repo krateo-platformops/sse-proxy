@@ -74,7 +74,16 @@ FORMAT JSONEachRow`
 // auditNamespaceFilter scopes to the caller's namespaces (bound Array(String)).
 // A scoped caller never sees cluster-scoped audit rows: the empty namespace is
 // never in the set.
-const auditNamespaceFilter = "\n  AND LogAttributes['k8s.namespace.name'] IN {namespaces:Array(String)}"
+//
+// A tenant sees audit records from the creation of its namespace onwards. Three predicates, all on bound
+// parameters (namespaces Array(String), sinces Array(Int64) in the same order, min_since Int64):
+// the IN prunes by namespace; the lower bound on the bare Timestamp column lets the primary key prune
+// by time; arrayExists is the authority, a row passing only in a namespace, from that namespace's
+// own start (nsScope.since).
+const auditNamespaceFilter = "\n  AND LogAttributes['k8s.namespace.name'] IN {namespaces:Array(String)}" +
+	"\n  AND Timestamp >= toDateTime64({min_since:Int64}, 9)" +
+	"\n  AND arrayExists((n, s) -> LogAttributes['k8s.namespace.name'] = n AND Timestamp >= toDateTime64(s, 9)," +
+	" {namespaces:Array(String)}, {sinces:Array(Int64)})"
 
 // auditWindowFilter bounds the query to rows at or after {since} (unix seconds),
 // comparing the bare Timestamp column so the primary key prunes.
@@ -99,6 +108,20 @@ type AuditRecord struct {
 	SessionID       string `json:"sessionId,omitempty"`
 }
 
+// minInt64 is the smallest of v, or 0 for none (a query is never built for none).
+func minInt64(v []int64) int64 {
+	if len(v) == 0 {
+		return 0
+	}
+	m := v[0]
+	for _, n := range v[1:] {
+		if n < m {
+			m = n
+		}
+	}
+	return m
+}
+
 // parseAuditLimit mirrors parseLimit, bounded to [1, defaultAuditLimit].
 func parseAuditLimit(raw string) int {
 	if raw == "" {
@@ -121,12 +144,15 @@ func buildAuditQuery(q url.Values, scope *nsScope, since int64) (string, map[str
 
 	nsPredicate := ""
 	if scope.restricted() {
-		arr, err := clickhouseArrayParam(scope.namespaces)
+		names, froms := scope.windows()
+		arr, err := clickhouseArrayParam(names)
 		if err != nil {
 			return "", nil, err
 		}
 		nsPredicate = auditNamespaceFilter
 		params["namespaces"] = arr
+		params["sinces"] = clickhouseInt64ArrayParam(froms)
+		params["min_since"] = strconv.FormatInt(minInt64(froms), 10)
 	}
 
 	windowPredicate := ""
@@ -228,7 +254,7 @@ func handleAudit(cfg config, client *http.Client, scoper *rbacScoper) http.Handl
 			w.Header().Set(scopeHeaderName, v)
 		}
 
-		if scope.restricted() && len(scope.namespaces) == 0 {
+		if scope.nothingVisible() {
 			// Authenticated but authorized for no namespace: empty, no round-trip.
 			fmt.Fprint(w, "[]")
 			return

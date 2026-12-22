@@ -31,10 +31,10 @@ func fakeKubeAPI(t *testing.T, sarCount *atomic.Int64) *httptest.Server {
 	mux.HandleFunc("/api/v1/namespaces", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"items": []map[string]any{
-				{"metadata": map[string]any{"name": "team-a"}},
-				{"metadata": map[string]any{"name": "team-b"}},
-				{"metadata": map[string]any{"name": "team-c"}},
-				{"metadata": map[string]any{"name": "krateo-system"}},
+				{"metadata": map[string]any{"name": "team-a", "creationTimestamp": testCreated}},
+				{"metadata": map[string]any{"name": "team-b", "creationTimestamp": testCreated}},
+				{"metadata": map[string]any{"name": "team-c", "creationTimestamp": testCreated}},
+				{"metadata": map[string]any{"name": "krateo-system", "creationTimestamp": testCreated}},
 			},
 		})
 	})
@@ -117,7 +117,7 @@ func TestScopeFor_ClusterWideUserIsUnrestricted(t *testing.T) {
 	if scope.restricted() {
 		t.Error("allowAll scope must not be restricted")
 	}
-	if !scope.allows("any-namespace") || !scope.allows("") {
+	if !scope.allows("any-namespace", testCreatedUnix) || !scope.allows("", testCreatedUnix) {
 		t.Error("allowAll scope must allow every namespace incl. cluster-scoped events")
 	}
 }
@@ -145,13 +145,13 @@ func TestScopeFor_TenantUserIsScoped(t *testing.T) {
 	if len(scope.namespaces) != 1 || scope.namespaces[0] != "team-a" {
 		t.Fatalf("alice namespaces = %v, want [team-a]", scope.namespaces)
 	}
-	if !scope.allows("team-a") {
+	if !scope.allows("team-a", testCreatedUnix) {
 		t.Error("alice must see team-a")
 	}
-	if scope.allows("team-b") {
+	if scope.allows("team-b", testCreatedUnix) {
 		t.Error("alice must NOT see team-b (another tenant)")
 	}
-	if scope.allows("") {
+	if scope.allows("", testCreatedUnix) {
 		t.Error("scoped user must NOT see cluster-scoped (namespace-less) events")
 	}
 }
@@ -176,7 +176,7 @@ func TestScopeFor_UnknownUserSeesNothing(t *testing.T) {
 	if scope.allowAll || len(scope.namespaces) != 0 {
 		t.Fatalf("unknown user must have an empty scope, got %+v", scope)
 	}
-	if scope.allows("team-a") {
+	if scope.allows("team-a", testCreatedUnix) {
 		t.Error("unknown user must not see any namespace")
 	}
 }
@@ -232,7 +232,7 @@ func TestScopeFor_FailsClosedOnAPIError(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBuildEventsQuery_ScopedAddsNamespacePredicate(t *testing.T) {
-	scope := &nsScope{namespaces: []string{"team-a", "team-b"}}
+	scope := testScope("team-a", "team-b")
 	q, params, err := buildEventsQuery(url.Values{}, scope, testSince)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -271,7 +271,7 @@ func TestBuildEventsQuery_UnscopedOmitsNamespacePredicate(t *testing.T) {
 
 func TestBuildEventsQuery_ScopeAndCompositionCompose(t *testing.T) {
 	cid := "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
-	scope := &nsScope{namespaces: []string{"team-a"}}
+	scope := testScope("team-a")
 	q, params, err := buildEventsQuery(mustValues(t, "composition_id="+cid), scope, testSince)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -313,7 +313,7 @@ func TestClickhouseArrayParam_RejectsNonDNSLabels(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClientWants_NamespaceScoping(t *testing.T) {
-	scoped := &nsScope{namespaces: []string{"team-a"}}
+	scoped := testScope("team-a")
 	cases := []struct {
 		name  string
 		c     *client
@@ -340,8 +340,8 @@ func TestClientWants_NamespaceScoping(t *testing.T) {
 
 func TestHubBroadcastRespectsNamespaceScope(t *testing.T) {
 	h := newHub()
-	tenantA := scopedClient("", 4, &nsScope{namespaces: []string{"team-a"}})
-	tenantB := scopedClient("", 4, &nsScope{namespaces: []string{"team-b"}})
+	tenantA := scopedClient("", 4, testScope("team-a"))
+	tenantB := scopedClient("", 4, testScope("team-b"))
 	admin := scopedClient("", 4, &nsScope{allowAll: true})
 	h.register(tenantA)
 	h.register(tenantB)
@@ -410,8 +410,8 @@ func TestScopeHeaderValue(t *testing.T) {
 		{"scoping disabled sends no header", nil, "", false},
 		{"allowAll", &nsScope{allowAll: true}, "*", true},
 		{"empty scope is an explicit token, not an empty value", &nsScope{}, "none", true},
-		{"single namespace", &nsScope{namespaces: []string{"demo-system"}}, "demo-system", true},
-		{"several, already sorted", &nsScope{namespaces: []string{"demo-system", "team-a"}}, "demo-system,team-a", true},
+		{"single namespace", testScope("demo-system"), "demo-system", true},
+		{"several, already sorted", testScope("demo-system", "team-a"), "demo-system,team-a", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, send := tc.scope.scopeHeaderValue()

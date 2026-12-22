@@ -72,6 +72,7 @@ mandatory)`) rather than serving unauthenticated. For a local dev harness, point
 | `AUDIT_SCOPING_APIGROUP` | *(inherits `RBAC_SCOPING_APIGROUP`)* | the RBAC apiGroup for `/audit` |
 | `RBAC_SCOPING_APIGROUP` | empty (core) | the RBAC apiGroup |
 | `RBAC_SCOPING_CACHE_TTL` | `60s` | per-(user, groups) scope cache TTL (Go duration). Concurrent misses for the same (user, groups) share one resolution, so a burst after an entry expires costs one SubjectAccessReview fan-out, not one per request. Also how often an open `/notifications` stream re-resolves its scope (see [api](./api.md#how-long-a-stream-lasts)) |
+| `NAMESPACE_SINCE` | *(empty)* | a JSON object from namespace name to a UTC time to the second, for example `{"tenant-a":"2026-12-01T00:00:00Z"}`: the namespace's records are visible from that time instead of from its creation. For restored clusters or an exception. Never read from the namespace object. The entry applies to the name, whatever the namespace's creation time; remove it when the namespace is deleted. The proxy logs each entry at start. A date still to come is refused, like a key that is not a namespace name or a value that is not such a time: the proxy does not start |
 | `KUBERNETES_API_URL` | in-cluster | Kubernetes API endpoint override (tests / local runs; in-cluster uses the mounted ServiceAccount token + CA) |
 
 The ServiceAccount needs `create subjectaccessreviews.authorization.k8s.io` and
