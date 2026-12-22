@@ -295,7 +295,7 @@ func TestBuildEventsQuery_CompositionIncludesOwnAndChildren(t *testing.T) {
 // composition predicate, it must be parenthesised.
 func TestBuildEventsQuery_ScopeCannotLeakThroughPrecedence(t *testing.T) {
 	cid := "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
-	scope := &nsScope{namespaces: []string{"team-a"}}
+	scope := testScope("team-a")
 	q, _, err := buildEventsQuery(mustValues(t, "composition_id="+cid), scope, testSince)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

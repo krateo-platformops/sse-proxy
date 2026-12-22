@@ -54,7 +54,7 @@ func newCountingKube(t *testing.T, delay time.Duration) *countingKube {
 		}
 		items := make([]map[string]any, 0, len(countingKubeNamespaces))
 		for _, ns := range countingKubeNamespaces {
-			items = append(items, map[string]any{"metadata": map[string]any{"name": ns}})
+			items = append(items, map[string]any{"metadata": map[string]any{"name": ns, "creationTimestamp": testCreated}})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
 	})

@@ -34,7 +34,7 @@ func TestBuildAuditQuery_Unscoped(t *testing.T) {
 }
 
 func TestBuildAuditQuery_ScopedInjectsBoundPredicate(t *testing.T) {
-	scope := &nsScope{allowAll: false, namespaces: []string{"tenant-a", "tenant-b"}}
+	scope := testScope("tenant-a", "tenant-b")
 	q, params, err := buildAuditQuery(url.Values{}, scope, 0)
 	if err != nil {
 		t.Fatal(err)

@@ -173,6 +173,10 @@ type sseMessage struct {
 	// cluster-scoped events). The hub uses it to enforce per-client RBAC
 	// namespace scoping at fan-out time (see rbac.go).
 	namespace string
+	// ts is the event's own time in unix seconds (the row's Timestamp): the scope lets a namespace's
+	// events through only from its start (nsScope.since), so the live stream applies the same rule as
+	// the history queries, event by event.
+	ts int64
 }
 
 type client struct {
@@ -215,7 +219,7 @@ func (c *client) wants(msg sseMessage) bool {
 	if topic != msg.topic {
 		return false
 	}
-	return c.scope.Load().allows(msg.namespace)
+	return c.scope.Load().allows(msg.namespace, msg.ts)
 }
 
 // globalTopic carries every event. A composition's events are also published on its own id.
@@ -539,14 +543,14 @@ func (p *poller) poll(ctx context.Context) {
 		// Global topic — mirrors eventsse behaviour where all events
 		// are published under the "krateo" topic. The event's namespace rides
 		// along so the hub can enforce per-client RBAC scoping at fan-out.
-		s, d := p.hub.broadcast(sseMessage{topic: globalTopic, data: data, namespace: row.ObjNamespace})
+		s, d := p.hub.broadcast(sseMessage{topic: globalTopic, data: data, namespace: row.ObjNamespace, ts: row.TsUnix})
 		delivered += s
 		dropped += d
 
 		// Composition-specific topic so per-composition listeners
 		// only receive their own events.
 		if row.CompositionID != "" {
-			s, d := p.hub.broadcast(sseMessage{topic: row.CompositionID, data: data, namespace: row.ObjNamespace})
+			s, d := p.hub.broadcast(sseMessage{topic: row.CompositionID, data: data, namespace: row.ObjNamespace, ts: row.TsUnix})
 			delivered += s
 			dropped += d
 		}
@@ -894,8 +898,16 @@ const compositionIDFilter = "\n  AND LogAttributes['krateo.io/composition-id'] =
 //
 // The first predicate is therefore a superset of the second, and the
 // conjunction selects exactly the rows the JSON predicate alone selected.
+//
+// A tenant sees events from the creation of its namespace onwards: a lower bound on TimestampTime prunes
+// by time (min_since), and the arrayExists below is the authority, an event passing only in its own
+// namespace and from that namespace's own start (nsScope.since). All bound: namespaces Array(String),
+// sinces Array(Int64) in the same order, min_since Int64.
 const namespaceFilter = "\n  AND ResourceAttributes['k8s.namespace.name'] IN {namespaces:Array(String)}" +
-	"\n  AND JSONExtractString(Body, 'object', 'involvedObject', 'namespace') IN {namespaces:Array(String)}"
+	"\n  AND JSONExtractString(Body, 'object', 'involvedObject', 'namespace') IN {namespaces:Array(String)}" +
+	"\n  AND TimestampTime >= toDateTime({min_since:Int64})" +
+	"\n  AND arrayExists((n, s) -> JSONExtractString(Body, 'object', 'involvedObject', 'namespace') = n" +
+	" AND Timestamp >= toDateTime64(s, 9), {namespaces:Array(String)}, {sinces:Array(Int64)})"
 
 // Window defaults. A request may narrow the window with ?window=; it can never
 // widen it past the maximum. The maximum matches otel_logs' 7-day TTL, so the
@@ -1028,12 +1040,15 @@ func buildEventsQuery(q url.Values, scope *nsScope, since int64) (string, map[st
 
 	nsPredicate := ""
 	if scope.restricted() {
-		arr, err := clickhouseArrayParam(scope.namespaces)
+		names, froms := scope.windows()
+		arr, err := clickhouseArrayParam(names)
 		if err != nil {
 			return "", nil, err
 		}
 		nsPredicate = namespaceFilter
 		params["namespaces"] = arr
+		params["sinces"] = clickhouseInt64ArrayParam(froms)
+		params["min_since"] = strconv.FormatInt(minInt64(froms), 10)
 	}
 
 	query := strings.Replace(eventsSQLTemplate, compositionPredicatePlaceholder, predicate, 1)
@@ -1185,7 +1200,7 @@ func handleEvents(cfg config, client *http.Client, scoper *rbacScoper) http.Hand
 			return
 		}
 
-		if scope.restricted() && len(scope.namespaces) == 0 {
+		if scope.nothingVisible() {
 			// Authenticated but authorized for no namespace: empty result,
 			// no ClickHouse round-trip.
 			setEventsHeaders(w, eventsStatusComplete, window)
@@ -1367,7 +1382,7 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 				}
 				// The hub checked the scope when it queued the message; check it again here, so a
 				// message queued before the scope narrowed is not written after.
-				if !c.scope.Load().allows(msg.namespace) {
+				if !c.scope.Load().allows(msg.namespace, msg.ts) {
 					continue
 				}
 				fmt.Fprintf(w, "event: %s\ndata: %s\n\n", msg.topic, msg.data)

@@ -84,7 +84,7 @@ func TestLoadAuditScoper_DivergedScoperDoesNotShareTheCache(t *testing.T) {
 
 	const key = "alice\x00devs"
 	ev.cache[key] = scopeEntry{
-		scope:   &nsScope{namespaces: []string{"tenant-a"}},
+		scope:   testScope("tenant-a"),
 		expires: time.Now().Add(time.Hour),
 	}
 	if _, leaked := au.cache[key]; leaked {

@@ -25,7 +25,9 @@ Returns recent Kubernetes events as a JSON array of `SSEK8sEvent`, newest first.
 All params are bound as ClickHouse query parameters, never concatenated into SQL.
 Auth (mandatory): `Authorization: Bearer <jwt>` or the session cookie. With RBAC
 scoping on, results are additionally filtered to the caller's authorized namespaces
-(empty scope ⇒ `[]`, no ClickHouse round-trip).
+(empty scope ⇒ `[]`, no ClickHouse round-trip). A tenant sees audit records and events from
+the creation of its namespace onwards, on `/events`, `/audit` and `/notifications` (`NAMESPACE_SINCE`
+sets a different start for named namespaces).
 
 ### Completeness headers and the query deadline
 
