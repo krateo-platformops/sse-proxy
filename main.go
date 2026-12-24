@@ -1352,9 +1352,23 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 			rescope = t.C
 		}
 
+		// sign-in check (signin.go, off unless an address is configured): ONE loop per token asks
+		// about it while any of its streams is open and tells them all at once; this stream just
+		// waits for that word. Nothing here asks anything.
+		var signInEnd <-chan string
+		if sw, watching := signInWatchFrom(r.Context()); watching {
+			sub, done := sw.subscribe()
+			defer done()
+			signInEnd = sub.ch
+		}
+
 		for {
 			select {
 			case <-r.Context().Done():
+				return
+			case comment := <-signInEnd:
+				fmt.Fprintf(w, ": %s\n\n", comment)
+				flusher.Flush()
 				return
 			case <-keepalive.C:
 				// SSE comment as a keepalive ping to prevent proxy timeouts.
