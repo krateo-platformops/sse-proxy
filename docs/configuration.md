@@ -79,6 +79,8 @@ The ServiceAccount needs `create subjectaccessreviews.authorization.k8s.io` and
 `list namespaces` ([`deploy/deployment.yaml`](../deploy/deployment.yaml)).
 
 ## Sign-in check (`signin.go`) — opt-in, off by default
+
+The check applies to the notification streams only (`/notifications` and `/notifications/`). `/events`, `/audit` and `/openapi.json` never ask it and behave exactly as with the check off, also while the address does not answer. Open point: a token whose sign-in was ended can still read `/events` and `/audit` until it expires, as before.
 With `SIGN_IN_CHECK_URL` empty nothing is asked and everything is as before. With an address set, the person's own token is shown to that ONE address when a stream opens, and then at an interval while it stays open, so a stream ends soon after the person's sign-ins are ended, not only when the token expires.
 
 | Variable | Default | Meaning |

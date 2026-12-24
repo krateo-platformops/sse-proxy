@@ -21,6 +21,8 @@ streams end together. Off by default: with the
 value empty nothing changes. An open stream already ended when its token expired (checked on 1.10.0,
 `TestNotifications_StreamEndsAtTokenExpiry`); that is unchanged.
 
+Scope: the notification streams only (`routeInfo.signInCheck`, pinned by a test). `/events`, `/audit` and `/openapi.json` ask nothing and are unchanged, so a restarting snowplow cannot refuse ordinary reads; a signed-out token can still read `/events` and `/audit` until it expires (open point).
+
 ## 2026-12-22 — a tenant sees audit records and events from the creation of its namespace onwards
 With RBAC scoping on, a caller who is not allowed everywhere sees the records of each permitted
 namespace from that namespace's creation (minus 5 seconds for clock differences) onwards, on

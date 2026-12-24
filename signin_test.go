@@ -777,3 +777,46 @@ func TestSignIn_NothingIsLeftWhenTheLastStreamEnds(t *testing.T) {
 		return runtime.NumGoroutine() <= base+2
 	})
 }
+
+// --- scope: the streams only ---------------------------------------------------------------------
+
+func TestSignIn_OnlyTheStreamRoutesAskTheCheck(t *testing.T) {
+	_, routes := buildMux(config{}, testAuthConfig(), newHub(), &http.Client{Transport: emptyJSONTransport{}}, nil, nil)
+	got := map[string]bool{}
+	for _, r := range routes {
+		got[r.pattern] = r.signInCheck
+	}
+	want := map[string]bool{"/notifications": true, "/notifications/": true, "/events": false, "/audit": false, "/openapi.json": false, "/health": false}
+	if len(got) != len(want) {
+		t.Fatalf("routes %v, want exactly %v", got, want)
+	}
+	for p, w := range want {
+		if g, ok := got[p]; !ok || g != w {
+			t.Fatalf("route %s: signInCheck=%v (registered=%v), want %v", p, g, ok, w)
+		}
+	}
+}
+
+func TestSignIn_OrdinaryReadsAskNothingAndBehaveAsToday(t *testing.T) {
+	f := newFakeSignIn(t, "hang") // the other side does not answer
+	c := testSignInChecker(t, f, time.Second, time.Minute, 300*time.Millisecond, 8)
+	with := signInRouter(authWith(c))
+	without := signInRouter(testAuthConfig())
+	tok := mintFor(t, "alice", time.Hour)
+	for _, path := range []string{"/events", "/audit", "/openapi.json"} {
+		ra := httptest.NewRequest(http.MethodGet, path, nil)
+		ra.Header.Set("Authorization", "Bearer "+tok)
+		rb := httptest.NewRequest(http.MethodGet, path, nil)
+		rb.Header.Set("Authorization", "Bearer "+tok)
+		a, b := serveOnce(with, ra), serveOnce(without, rb)
+		if a.Code != b.Code {
+			t.Fatalf("%s: with the check on and nobody answering: %d; today: %d", path, a.Code, b.Code)
+		}
+		if a.Code == http.StatusServiceUnavailable && strings.Contains(a.Body.String(), "sign-in check") {
+			t.Fatalf("%s was refused because of the check", path)
+		}
+	}
+	if n := f.requests.Load(); n != 0 {
+		t.Fatalf("the ordinary reads asked the check %d times, want 0", n)
+	}
+}

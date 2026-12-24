@@ -35,7 +35,7 @@ Everything is env vars — see [docs/configuration.md](docs/configuration.md). M
 | `CLICKHOUSE_URL` | in-cluster ClickHouse | where events are polled from |
 | `URL_AUTHN` | authn in `krateo-system` | authn's base URL; the JWKS public-key set is derived from it and used to verify caller JWTs (RS256). Auth is **mandatory** — there is no open/pass-through mode. If `URL_AUTHN` and `JWT_JWKS_URL` are **both** empty the proxy refuses to start (fail-closed); for a local dev harness point them at a fake JWKS server |
 | `RBAC_SCOPING_ENABLED` | `false` | opt-in server-side per-tenant namespace scoping (requires the JWKS source to resolve; on `main`, not yet in a published image) |
-| `SIGN_IN_CHECK_URL` | empty (off) | opt-in: the person's own token is shown to this one address when a stream opens and at an interval while it is open, so a stream ends soon after their sign-in is ended; see [configuration](docs/configuration.md#sign-in-check-signingo--opt-in-off-by-default). Where network rules are enforced, sse-proxy needs a way out to that address and the one that answers needs a way in from sse-proxy |
+| `SIGN_IN_CHECK_URL` | empty (off) | opt-in: the person's own token is shown to this one address when a stream opens and at an interval while it is open, so a notification stream (only those) ends soon after their sign-in is ended; see [configuration](docs/configuration.md#sign-in-check-signingo--opt-in-off-by-default). Where network rules are enforced, sse-proxy needs a way out to that address and the one that answers needs a way in from sse-proxy |
 
 ## OpenAPI
 

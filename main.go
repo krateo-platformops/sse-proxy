@@ -1416,6 +1416,9 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 type routeInfo struct {
 	pattern       string
 	authenticated bool
+	// signInCheck is true on the routes that hold a stream open and so ask the sign-in check (signin.go):
+	// /notifications and /notifications/. An ordinary read does not, so it never waits for the check.
+	signInCheck bool
 }
 
 // buildMux registers every route and returns the mux with the table of what it registered.
@@ -1430,6 +1433,12 @@ func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, 
 		routes = append(routes, routeInfo{pattern: pattern, authenticated: true})
 		mux.HandleFunc(pattern, auth.requireBearer(next))
 	}
+	// protectedStream is protected plus the sign-in check (a no-op while no address is configured): for the
+	// routes that keep a stream open until its token expires.
+	protectedStream := func(pattern string, next http.HandlerFunc) {
+		routes = append(routes, routeInfo{pattern: pattern, authenticated: true, signInCheck: true})
+		mux.HandleFunc(pattern, auth.requireBearerStream(next))
+	}
 	open := func(pattern string, next http.HandlerFunc) {
 		routes = append(routes, routeInfo{pattern: pattern})
 		mux.HandleFunc(pattern, next)
@@ -1437,8 +1446,8 @@ func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, 
 	protected("/events", handleEvents(cfg, client, scoper))
 	// /audit is scoped to the caller's namespaces exactly like /events.
 	protected("/audit", handleAudit(cfg, client, auditScoper))
-	protected("/notifications/", handleSSE(h, scoper))
-	protected("/notifications", handleSSE(h, scoper))
+	protectedStream("/notifications/", handleSSE(h, scoper))
+	protectedStream("/notifications", handleSSE(h, scoper))
 	open("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, "ok")

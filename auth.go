@@ -351,6 +351,16 @@ func queryTokenParam(r *http.Request) string {
 // and the User-Agent, never the value, so operators can find a stale client. Route is
 // the registered pattern, so a caller can't choose what it logs, and User-Agent is cut.
 func (a authConfig) requireBearer(next http.HandlerFunc) http.HandlerFunc {
+	return a.bearer(next, false)
+}
+
+// requireBearerStream is requireBearer plus the optional sign-in check (signin.go), for the routes that
+// keep a stream open. With no address configured it is requireBearer.
+func (a authConfig) requireBearerStream(next http.HandlerFunc) http.HandlerFunc {
+	return a.bearer(next, true)
+}
+
+func (a authConfig) bearer(next http.HandlerFunc, signInCheck bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if param := queryTokenParam(r); param != "" {
 			slogWarnCtx(r.Context(), "sse-proxy", "refused a token in the query string",
@@ -382,7 +392,7 @@ func (a authConfig) requireBearer(next http.HandlerFunc) http.HandlerFunc {
 		// address. A token that no longer counts is refused with that address's own body; no clear
 		// answer is a 503 and the stream is not opened.
 		var watch *signInWatch
-		if a.signIn != nil {
+		if signInCheck && a.signIn != nil {
 			ans, entry := a.signIn.checkAtOpen(r.Context(), token)
 			switch ans.kind {
 			case signInRefused:
