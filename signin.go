@@ -11,12 +11,19 @@ package main
 // The documented answers (the address is whatever the operator configures; nothing here knows
 // who answers):
 //
-//	401 with a JSON Status body whose details.causes[0].reason is set: the token no longer counts.
-//	    The body and the challenge are passed on to the caller byte for byte.
-//	400 whose body says that a required query parameter is missing: the token was accepted and
-//	    the request was refused for what it lacks. The token counts.
+//	401 with a JSON Status body whose details.causes[0].reason is one of the NAMED ending causes
+//	    (SIGN_IN_CHECK_ENDING_CAUSES): the token no longer counts. The body and the challenge are
+//	    passed on to the caller byte for byte. Any other cause, or no cause, is unknown and is logged
+//	    as a warning with the cause (a wrong setting at the other end must be seen at once, and
+//	    must not end everybody's streams).
+//	400 that says the token was accepted: the header SIGN_IN_CHECK_CLEAR_HEADER (Name:Value) when the
+//	    answer has it, which then decides; otherwise a body that says that a required query
+//	    parameter is missing. The token counts.
 //	anything else (200 with an event stream, which is closed at once, other 4xx, 5xx, a redirect,
 //	    no answer in time, a body that cannot be read): unknown.
+//
+// The first ending answer for a token is final for the streams that hold it: a later "clear" (another
+// replica that has not seen the end yet) cannot keep them.
 //
 // Unknown at the start (after one retry) is a 503 and the stream is not opened. While streams are open there is
 // ONE loop per token, asking every interval times 0.8 to 1.0, and telling all of that token's streams at once; an
@@ -54,6 +61,15 @@ const (
 	envSignInCheckGiveUpAfter = "SIGN_IN_CHECK_GIVE_UP_AFTER"
 	envSignInCheckTimeout     = "SIGN_IN_CHECK_TIMEOUT"
 	envSignInCheckMaxInFlight = "SIGN_IN_CHECK_MAX_IN_FLIGHT"
+	envSignInEndingCauses     = "SIGN_IN_CHECK_ENDING_CAUSES"
+	envSignInClearHeader      = "SIGN_IN_CHECK_CLEAR_HEADER"
+
+	// defaultSignInEndingCauses are the causes of a 401 that end a stream: the token no longer counts.
+	defaultSignInEndingCauses = "SessionEnded,TokenExpired,TokenInvalid,KeyNotPublished"
+	// defaultSignInClearHeader is the header (Name:Value) with which the other end says "the token counts".
+	defaultSignInClearHeader = "X-Snowplow-Refreshes-Cause:SubscriptionMissing"
+	// signInMaxCauses bounds the distinct unexpected causes that have a log throttle of their own.
+	signInMaxCauses = 16
 
 	defaultSignInCheckInterval    = 30 * time.Second
 	defaultSignInCheckGiveUpAfter = 5 * time.Minute
@@ -85,6 +101,33 @@ type signInAnswer struct {
 	challenge string
 	cause     string
 	at        time.Time
+	// unexpected is set on an unknown answer that came from a 401 whose cause is not an ending one: the
+	// cause with everything but [A-Za-z0-9] removed, cut to 64 characters; signInNoCause when it had none.
+	unexpected string
+}
+
+// signInNoCause stands for "a 401 without a cause" in answer.unexpected.
+const signInNoCause = "-"
+
+// sanitizeSignInCause keeps [A-Za-z0-9] of a cause, at most 64 characters.
+func sanitizeSignInCause(s string) string {
+	b := make([]byte, 0, 64)
+	for i := 0; i < len(s) && len(b) < 64; i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			b = append(b, c)
+		}
+	}
+	return string(b)
+}
+
+// unexpectedSignInCause is the cause as it may be logged. One without a letter or digit counts as none, so that
+// it still gets its warning.
+func unexpectedSignInCause(s string) string {
+	if c := sanitizeSignInCause(s); c != "" {
+		return c
+	}
+	return signInNoCause
 }
 
 // signInChecker asks the configured address. Its zero value is not usable: use newSignInChecker.
@@ -96,6 +139,12 @@ type signInChecker struct {
 	client      *http.Client
 	sem         chan struct{}
 	now         func() time.Time
+	ending      map[string]bool // the causes of a 401 that end a stream
+	clearHeader string          // canonical header name; "" = none
+	clearValue  string
+
+	causeMu  sync.Mutex
+	causeLog map[string]*logThrottle // one throttle per unexpected cause, at most signInMaxCauses
 
 	mu      sync.Mutex // guards entries and every entry's refs, subs and stop
 	entries map[[sha256.Size]byte]*signInEntry
@@ -107,11 +156,45 @@ type signInChecker struct {
 }
 
 type signInConfig struct {
-	url         string
-	interval    time.Duration
-	giveUpAfter time.Duration
-	timeout     time.Duration
-	maxInFlight int
+	url          string
+	interval     time.Duration
+	giveUpAfter  time.Duration
+	timeout      time.Duration
+	maxInFlight  int
+	endingCauses []string
+	clearHeader  string // Name:Value
+}
+
+// parseSignInCauses reads a comma list of causes: [A-Za-z0-9]{1,64} each. The error never repeats the value.
+func parseSignInCauses(raw string) ([]string, error) {
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if len(p) > 64 || sanitizeSignInCause(p) != p {
+			return nil, fmt.Errorf("%s must be a comma list of names made of letters and digits (at most 64 characters each)", envSignInEndingCauses)
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s must name at least one cause", envSignInEndingCauses)
+	}
+	return out, nil
+}
+
+// splitSignInClearHeader reads Name:Value. The error never repeats the value.
+func splitSignInClearHeader(raw string) (name, value string, err error) {
+	i := strings.Index(raw, ":")
+	if i <= 0 {
+		return "", "", fmt.Errorf("%s must be Name:Value", envSignInClearHeader)
+	}
+	name, value = strings.TrimSpace(raw[:i]), strings.TrimSpace(raw[i+1:])
+	if name == "" || value == "" || strings.ContainsAny(name, " \t\r\n") || strings.ContainsAny(value, "\r\n") {
+		return "", "", fmt.Errorf("%s must be Name:Value", envSignInClearHeader)
+	}
+	return http.CanonicalHeaderKey(name), value, nil
 }
 
 // loadSignInConfig reads the environment. An empty address is "off" (ok false). An address that is
@@ -140,6 +223,15 @@ func loadSignInConfig() (signInConfig, bool, error) {
 	}
 	if c.interval <= 0 || c.giveUpAfter <= 0 || c.timeout <= 0 {
 		return signInConfig{}, false, fmt.Errorf("%s, %s and %s must be positive durations", envSignInCheckInterval, envSignInCheckGiveUpAfter, envSignInCheckTimeout)
+	}
+	causes, err := parseSignInCauses(getEnv(envSignInEndingCauses, defaultSignInEndingCauses))
+	if err != nil {
+		return signInConfig{}, false, err
+	}
+	c.endingCauses = causes
+	c.clearHeader = strings.TrimSpace(getEnv(envSignInClearHeader, defaultSignInClearHeader))
+	if _, _, err := splitSignInClearHeader(c.clearHeader); err != nil {
+		return signInConfig{}, false, err
 	}
 	return c, true, nil
 }
@@ -180,6 +272,20 @@ func newSignInChecker(c signInConfig, client *http.Client) (*signInChecker, erro
 	if c.maxInFlight <= 0 {
 		c.maxInFlight = defaultSignInCheckMaxInFlight
 	}
+	if len(c.endingCauses) == 0 {
+		c.endingCauses, _ = parseSignInCauses(defaultSignInEndingCauses)
+	}
+	if c.clearHeader == "" {
+		c.clearHeader = defaultSignInClearHeader
+	}
+	hn, hv, err := splitSignInClearHeader(c.clearHeader)
+	if err != nil {
+		return nil, err
+	}
+	ending := map[string]bool{}
+	for _, cause := range c.endingCauses {
+		ending[cause] = true
+	}
 	meter := otel.GetMeterProvider().Meter(meterName)
 	mk := func(name, desc string) (metric.Int64Counter, error) {
 		return meter.Int64Counter(name, metric.WithDescription(desc))
@@ -208,6 +314,10 @@ func newSignInChecker(c signInConfig, client *http.Client) (*signInChecker, erro
 		client:      client,
 		sem:         make(chan struct{}, c.maxInFlight),
 		now:         time.Now,
+		ending:      ending,
+		clearHeader: hn,
+		clearValue:  hv,
+		causeLog:    map[string]*logThrottle{},
 		entries:     map[[sha256.Size]byte]*signInEntry{},
 		refusals:    refusals,
 		ended:       ended,
@@ -246,6 +356,7 @@ type signInEntry struct {
 	subs      map[*signInSub]struct{}
 	stop      context.CancelFunc // ends the loop; non-nil while the loop runs
 	lastClear time.Time          // the time of the last clear ANSWER (not of its reuse)
+	endedBy   string             // set by the first ending answer; final while the entry exists
 }
 
 // acquire returns the entry of token and counts a holder. release must follow.
@@ -366,6 +477,11 @@ func (c *signInChecker) subscribe(e *signInEntry) *signInSub {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e.subs[sub] = struct{}{}
+	if e.endedBy != "" { // the token's end was already seen: a stream that arrives now is told at once
+		sub.ch <- e.endedBy
+		c.ended.Add(context.Background(), 1)
+		return sub
+	}
 	if e.stop == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		e.stop = cancel
@@ -408,6 +524,7 @@ func (c *signInChecker) loop(ctx context.Context, e *signInEntry) {
 			}
 		case signInRefused:
 			reason = "sign-in ended"
+			e.endedBy = reason // final: a later "clear" from another replica cannot keep these streams
 		default:
 			if c.now().Sub(e.lastClear) >= c.giveUpAfter {
 				reason = "sign-in check unavailable"
@@ -499,12 +616,45 @@ func (c *signInChecker) ask(ctx context.Context, token string) signInAnswer {
 		c.unknowns.Add(ctx, 1)
 		return unknown
 	}
-	a := signInClassify(resp.StatusCode, resp.Header.Get("WWW-Authenticate"), body)
+	a := signInClassify(c, resp.StatusCode, resp.Header, body)
 	a.at = c.now()
 	if a.kind == signInUnknown {
 		c.unknowns.Add(ctx, 1)
+		if a.unexpected != "" {
+			c.logUnexpected(ctx, a.unexpected)
+		}
 	}
 	return a
+}
+
+// logUnexpected warns that the other end answered 401 with a cause that is not an ending one (or with none),
+// so a wrong setting is seen at once. One line a minute per cause, at most signInMaxCauses causes with a
+// throttle of their own, the rest share one; the cause is [A-Za-z0-9] only and at most 64 characters.
+func (c *signInChecker) logUnexpected(ctx context.Context, cause string) {
+	key := cause
+	c.causeMu.Lock()
+	th := c.causeLog[key]
+	if th == nil {
+		if len(c.causeLog) >= signInMaxCauses {
+			key = "other"
+			th = c.causeLog[key]
+		}
+		if th == nil {
+			th = newLogThrottle(time.Minute)
+			c.causeLog[key] = th
+		}
+	}
+	c.causeMu.Unlock()
+	ok, suppressed := th.allow(c.now())
+	if !ok {
+		return
+	}
+	shown := cause
+	if cause == signInNoCause {
+		shown = "(none)"
+	}
+	slogWarnCtx(ctx, "sse", "sign-in check: the other end refused the token with a cause that is not in "+envSignInEndingCauses+"; treated as no answer",
+		slog.String("cause", shown), slog.Int64("suppressed_since_last_log", suppressed))
 }
 
 // signInClassify is classifySignInAnswer; a variable so that a test can swap in a wrong one and see the
@@ -512,7 +662,7 @@ func (c *signInChecker) ask(ctx context.Context, token string) signInAnswer {
 var signInClassify = classifySignInAnswer
 
 // classifySignInAnswer maps the documented answers. Anything it does not recognise is unknown.
-func classifySignInAnswer(status int, challenge string, body []byte) signInAnswer {
+func classifySignInAnswer(c *signInChecker, status int, h http.Header, body []byte) signInAnswer {
 	switch status {
 	case http.StatusUnauthorized:
 		var st struct {
@@ -523,17 +673,28 @@ func classifySignInAnswer(status int, challenge string, body []byte) signInAnswe
 			} `json:"details"`
 		}
 		if json.Unmarshal(body, &st) != nil || len(st.Details.Causes) == 0 {
-			return signInAnswer{kind: signInUnknown}
+			return signInAnswer{kind: signInUnknown, unexpected: signInNoCause}
 		}
 		cause := st.Details.Causes[0].Reason
-		if cause == "" || len(cause) > 64 {
-			return signInAnswer{kind: signInUnknown}
+		if cause == "" {
+			return signInAnswer{kind: signInUnknown, unexpected: signInNoCause}
 		}
+		if len(cause) > 64 || !c.ending[cause] {
+			return signInAnswer{kind: signInUnknown, unexpected: unexpectedSignInCause(cause)}
+		}
+		challenge := h.Get("WWW-Authenticate")
 		if !signInChallengeRe.MatchString(challenge) {
 			challenge = `Bearer error="invalid_token"`
 		}
 		return signInAnswer{kind: signInRefused, body: append([]byte(nil), body...), challenge: challenge, cause: cause}
 	case http.StatusBadRequest:
+		if vals := h.Values(c.clearHeader); len(vals) > 0 {
+			// the header decides, whatever the text says
+			if len(vals) == 1 && strings.TrimSpace(vals[0]) == c.clearValue {
+				return signInAnswer{kind: signInClear}
+			}
+			return signInAnswer{kind: signInUnknown}
+		}
 		if strings.Contains(string(body), "missing 'sub' query parameter") {
 			return signInAnswer{kind: signInClear}
 		}
