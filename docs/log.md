@@ -21,7 +21,7 @@ streams end together. Off by default: with the
 value empty nothing changes. An open stream already ended when its token expired (checked on 1.10.0,
 `TestNotifications_StreamEndsAtTokenExpiry`); that is unchanged.
 
-Scope: the notification streams only (`routeInfo.signInCheck`, pinned by a test). `/events`, `/audit` and `/openapi.json` ask nothing and are unchanged.
+Scope: the notification streams, `/notifications` and `/notifications/` (`routeInfo.signInCheck`, pinned by a test).
 
 Tried against a released snowplow 1.12.98 on a test cluster: the open stream ended about 9 s after the end of the sign-in, the reconnect got the 401 with the body equal to the fixture; with snowplow away a new open got 503 with `Retry-After: 5`, the open stream was kept and ended after 299.6 s with "sign-in check unavailable", and opens worked again 3 s after snowplow was back. snowplow's CPU went from 0.002 to 0.010 cores at 17 questions a second (median 1.6 ms, 99th percentile 10.3 ms per answer).
 

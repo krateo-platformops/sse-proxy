@@ -1416,8 +1416,7 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 type routeInfo struct {
 	pattern       string
 	authenticated bool
-	// signInCheck is true on the routes that hold a stream open and so ask the sign-in check (signin.go):
-	// /notifications and /notifications/. An ordinary read does not, so it never waits for the check.
+	// signInCheck is true on the routes that ask the sign-in check (signin.go): /notifications and /notifications/.
 	signInCheck bool
 }
 
