@@ -605,7 +605,7 @@ func TestSignIn_WholeWaySignOutEndsTheStreamAndTheReconnectGetsTheCause(t *testi
 
 	time.Sleep(500 * time.Millisecond)
 	signedOut := time.Now()
-	f.endedTok.Store(tok)
+	f.endedTok.Store(tok, true)
 	bound := time.Duration(float64(interval)*1.2) + 2*time.Second + 300*time.Millisecond // interval + spread + the limit of one question + slack
 	select {
 	case <-done:
@@ -641,7 +641,7 @@ func TestSignIn_OnlyTheEndedTokensStreamEnds(t *testing.T) {
 	waitFor(t, "both streams to open", 2*time.Second, func() bool {
 		return strings.HasPrefix(wA.String(), ": connected\n\n") && strings.HasPrefix(wB.String(), ": connected\n\n")
 	})
-	f.endedTok.Store(a)
+	f.endedTok.Store(a, true)
 	select {
 	case <-doneA:
 	case <-time.After(3 * time.Second):
@@ -710,7 +710,7 @@ func TestSignIn_OneLoopPerTokenAndAllItsStreamsEndTogether(t *testing.T) {
 	if n := f.requests.Load() - before; n > 7 {
 		t.Fatalf("%d questions in about 1 s with an interval of 200 ms and three streams: one clock per token means at most 6 or 7, not one per stream", n)
 	}
-	f.endedTok.Store(tok)
+	f.endedTok.Store(tok, true)
 	var ended [3]time.Time
 	for i := range dones {
 		select {
@@ -737,7 +737,7 @@ func TestSignIn_SomebodyWhoJustSignedOutCannotOpen(t *testing.T) {
 	router := signInRouter(authWith(c))
 	w, done := serveStream(router, openRequest(tok).WithContext(ctx))
 	waitFor(t, "the first stream", 2*time.Second, func() bool { return strings.HasPrefix(w.String(), ": connected\n\n") })
-	f.endedTok.Store(tok) // signed out everywhere, a moment after the last clear answer
+	f.endedTok.Store(tok, true) // signed out everywhere, a moment after the last clear answer
 	if r := serveOnce(router, openRequest(tok)); r.Code != http.StatusUnauthorized {
 		t.Fatalf("a token that was just signed out opened a request: %d", r.Code)
 	}
