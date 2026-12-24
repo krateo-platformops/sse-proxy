@@ -2,6 +2,8 @@ module github.com/krateo-platformops/sse-proxy
 
 go 1.26.10
 
+toolchain go1.26.12
+
 require (
 	github.com/golang-jwt/jwt/v5 v5.2.2
 	github.com/krateo-platformops/plumbing v1.144.0
