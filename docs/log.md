@@ -11,6 +11,9 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-25 — the sign-in check ends streams only for named causes (1.11.1)
+A `401` from the checked address ended a stream whatever its cause, so a wrong setting at the other end (an audience mismatch, a missing token) would have ended everybody's streams at the first question. Now only the causes in `SIGN_IN_CHECK_ENDING_CAUSES` (default `SessionEnded`, `TokenExpired`, `TokenInvalid`, `KeyNotPublished`) end a stream; any other cause, or none, is no answer, with a warning that names the cause (letters and digits, at most 64 characters, once a minute per cause). "The token counts" is decided by the response header of `SIGN_IN_CHECK_CLEAR_HEADER` (default `X-Snowplow-Refreshes-Cause:SubscriptionMissing`) when the answer has it, otherwise by the text of the `400` as before. The first ending answer for a token is final for the streams that hold it. The address must be snowplow 1.12.98 or later.
+
 ## 2026-12-24 — an optional sign-in check ends a stream when a person's sign-in is ended (1.11.0)
 A stream was checked once, when it opened, and then stayed open until its token expired, also after the
 person ended all of their sign-ins on another device. With `SIGN_IN_CHECK_URL` set, the person's token
