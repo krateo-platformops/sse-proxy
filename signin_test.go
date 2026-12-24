@@ -32,6 +32,7 @@ type fakeSignIn struct {
 	requests  atomic.Int64
 	inflight  atomic.Int64
 	maxSeen   atomic.Int64
+	opened    atomic.Int64 // event-stream answers begun
 	streamed  atomic.Int64 // event-stream answers whose connection the asker closed
 	delay     atomic.Int64 // ns each answer waits
 	failFirst atomic.Int64 // this many answers, from now, are a 500 whatever the mode
@@ -117,6 +118,7 @@ func (f *fakeSignIn) serve(w http.ResponseWriter, r *http.Request) {
 	case "stream":
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
+		f.opened.Add(1)
 		_, _ = w.Write([]byte(": keepalive\n\n"))
 		w.(http.Flusher).Flush()
 		select {
@@ -322,7 +324,30 @@ func TestSignIn_AnEventStreamAnswerIsClosedAtOnce(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status %d, want 503", w.Code)
 	}
-	waitFor(t, "the connection of the event stream to be closed by the asker", 2*time.Second, func() bool { return f.streamed.Load() == 1 })
+	// The opening asks, then retries once: every event stream that was opened must have been closed by the asker.
+	waitFor(t, "every opened event stream to be closed by the asker", 3*time.Second, func() bool {
+		o := f.opened.Load()
+		return o >= 1 && f.streamed.Load() == o
+	})
+	if o := f.opened.Load(); o < 1 || o > 2 {
+		t.Fatalf("%d event streams were opened, want 1 or 2 (the question and its one retry)", o)
+	}
+}
+
+// The counter above must be able to tell: a client that keeps the body open leaves it behind, and closing moves it.
+func TestSignIn_MutationAnEventStreamLeftOpenIsSeenByTheCounter(t *testing.T) {
+	f := newFakeSignIn(t, "stream")
+	resp, err := http.Get(f.srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the stream to be begun", 2*time.Second, func() bool { return f.opened.Load() == 1 })
+	time.Sleep(300 * time.Millisecond)
+	if f.streamed.Load() != 0 {
+		t.Fatal("the counter moved while the body was held open: it does not measure closing")
+	}
+	resp.Body.Close()
+	waitFor(t, "the closed stream to be counted", 2*time.Second, func() bool { return f.streamed.Load() == 1 })
 }
 
 func TestSignIn_ARedirectIsNotFollowedAndTheTokenGoesNowhereElse(t *testing.T) {
