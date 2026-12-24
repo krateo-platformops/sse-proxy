@@ -11,6 +11,16 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-24 — an optional sign-in check ends a stream when a person's sign-in is ended (1.11.0)
+A stream was checked once, when it opened, and then stayed open until its token expired, also after the
+person ended all of their sign-ins on another device. With `SIGN_IN_CHECK_URL` set, the person's token
+is shown to that one address when a stream opens and at an interval while it is open; a refusal ends
+the stream and is passed on byte for byte, and a missing or unclear answer is a 503 at the start (after one retry) and,
+while open, ends the streams after `SIGN_IN_CHECK_GIVE_UP_AFTER` (5 minutes). One loop per token asks, so all of a token's
+streams end together. Off by default: with the
+value empty nothing changes. An open stream already ended when its token expired (checked on 1.10.0,
+`TestNotifications_StreamEndsAtTokenExpiry`); that is unchanged.
+
 ## 2026-12-22 — a tenant sees audit records and events from the creation of its namespace onwards
 With RBAC scoping on, a caller who is not allowed everywhere sees the records of each permitted
 namespace from that namespace's creation (minus 5 seconds for clock differences) onwards, on

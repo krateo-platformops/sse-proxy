@@ -78,6 +78,19 @@ mandatory)`) rather than serving unauthenticated. For a local dev harness, point
 The ServiceAccount needs `create subjectaccessreviews.authorization.k8s.io` and
 `list namespaces` ([`deploy/deployment.yaml`](../deploy/deployment.yaml)).
 
+## Sign-in check (`signin.go`) — opt-in, off by default
+With `SIGN_IN_CHECK_URL` empty nothing is asked and everything is as before. With an address set, the person's own token is shown to that ONE address when a stream opens, and then at an interval while it stays open, so a stream ends soon after the person's sign-ins are ended, not only when the token expires.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SIGN_IN_CHECK_URL` | empty (off) | absolute http(s) URL, with a host and no user info, query or fragment; a value that is not one stops the start. The question is a `GET` with `Authorization: Bearer <the token>`, `User-Agent: sse-proxy` and no other parameter |
+| `SIGN_IN_CHECK_INTERVAL` | `30s` | how often an open stream asks again (spread by plus or minus a fifth) |
+| `SIGN_IN_CHECK_GIVE_UP_AFTER` | `5m` | an open stream ends after this long without a clear answer |
+| `SIGN_IN_CHECK_TIMEOUT` | `2s` | the limit of one question |
+| `SIGN_IN_CHECK_MAX_IN_FLIGHT` | `8` | questions out at once |
+
+Answers: a `401` whose JSON body has `details.causes[0].reason` means the token no longer counts; the body and the `WWW-Authenticate` challenge are passed on byte for byte, and an open stream ends with a comment line. A `400` whose body says that a query parameter is missing means the token was accepted: it counts. Anything else is unknown: a `200` event stream (closed at once), another `4xx`, a `5xx`, a redirect (never followed), no answer in time, a body over 4 KB. Every request is answered by a question that began after it arrived, never by an older answer, so a person who has just signed out everywhere cannot open. Unknown at the start gets one retry inside `SIGN_IN_CHECK_TIMEOUT`, then a `503` and no stream. While streams are open there is ONE loop per token (asking every `SIGN_IN_CHECK_INTERVAL` times 0.8 to 1.0) that tells all of that token's streams at once, so a stream ends within the interval plus the time limit of one question, with any number of tabs; unknown is asked again and the streams end after `SIGN_IN_CHECK_GIVE_UP_AFTER` without a clear answer. The loop ends with the last stream. The question runs on a context of its own: a caller that leaves does not spoil it for the others. The key in memory is a SHA-256 of the token. The token goes only to the configured address, uses no environment proxy, and is in no log line, error text or metric. Metrics: `sse_proxy_sign_in_questions_total`, `sse_proxy_sign_in_refusals_total`, `sse_proxy_streams_ended_sign_in_total`, `sse_proxy_sign_in_unknown_total`.
+
 ## OpenTelemetry (`telemetry.go`) — gated, default-off
 
 | Var | Default | Purpose |
