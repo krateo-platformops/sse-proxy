@@ -220,7 +220,7 @@ func newSignInChecker(c signInConfig, client *http.Client) (*signInChecker, erro
 // times a number between 0.8 and 1.0, so the bound for ending a stream is the interval plus the limit of
 // one question, whatever the number of tabs, and different tokens do not all ask in the same second.
 func (c *signInChecker) nextDelay() time.Duration {
-	f := 0.8 + 0.2*rand.Float64()
+	f := 0.8 + 0.2*rand.Float64() // #nosec G404 -- spreads the questions over time, protects nothing
 	return time.Duration(float64(c.interval) * f)
 }
 

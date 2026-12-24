@@ -23,6 +23,8 @@ value empty nothing changes. An open stream already ended when its token expired
 
 Scope: the notification streams only (`routeInfo.signInCheck`, pinned by a test). `/events`, `/audit` and `/openapi.json` ask nothing and are unchanged.
 
+Tried against a released snowplow 1.12.98 on a test cluster: the open stream ended about 9 s after the end of the sign-in, the reconnect got the 401 with the body equal to the fixture; with snowplow away a new open got 503 with `Retry-After: 5`, the open stream was kept and ended after 299.6 s with "sign-in check unavailable", and opens worked again 3 s after snowplow was back. snowplow's CPU went from 0.002 to 0.010 cores at 17 questions a second (median 1.6 ms, 99th percentile 10.3 ms per answer).
+
 ## 2026-12-22 — a tenant sees audit records and events from the creation of its namespace onwards
 With RBAC scoping on, a caller who is not allowed everywhere sees the records of each permitted
 namespace from that namespace's creation (minus 5 seconds for clock differences) onwards, on
