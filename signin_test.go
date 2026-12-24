@@ -1112,6 +1112,13 @@ func TestSignIn_AnotherCauseIsLoggedOnceAMinuteAndCleaned(t *testing.T) {
 	if strings.Contains(out, tok) {
 		t.Fatal("the token is in the log")
 	}
+	// a cause without a letter or digit still gets its warning
+	buf.Reset()
+	f.set("cause=--..--")
+	askOnce(c, tok)
+	if out := buf.String(); strings.Count(out, "is not in SIGN_IN_CHECK_ENDING_CAUSES") != 1 || !strings.Contains(out, "cause=(none)") {
+		t.Fatalf("a cause of special characters only is not logged: %q", out)
+	}
 	// many different causes: a bounded number of throttles
 	for i := 0; i < 40; i++ {
 		f.set("cause=Odd" + strconv.Itoa(i))

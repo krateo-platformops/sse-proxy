@@ -121,6 +121,15 @@ func sanitizeSignInCause(s string) string {
 	return string(b)
 }
 
+// unexpectedSignInCause is the cause as it may be logged. One without a letter or digit counts as none, so that
+// it still gets its warning.
+func unexpectedSignInCause(s string) string {
+	if c := sanitizeSignInCause(s); c != "" {
+		return c
+	}
+	return signInNoCause
+}
+
 // signInChecker asks the configured address. Its zero value is not usable: use newSignInChecker.
 type signInChecker struct {
 	url         string
@@ -671,7 +680,7 @@ func classifySignInAnswer(c *signInChecker, status int, h http.Header, body []by
 			return signInAnswer{kind: signInUnknown, unexpected: signInNoCause}
 		}
 		if len(cause) > 64 || !c.ending[cause] {
-			return signInAnswer{kind: signInUnknown, unexpected: sanitizeSignInCause(cause)}
+			return signInAnswer{kind: signInUnknown, unexpected: unexpectedSignInCause(cause)}
 		}
 		challenge := h.Get("WWW-Authenticate")
 		if !signInChallengeRe.MatchString(challenge) {
