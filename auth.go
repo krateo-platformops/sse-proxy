@@ -96,6 +96,9 @@ type authConfig struct {
 	// keyLog rate-limits the warning logged for each 503 (see
 	// logKeyUnavailable). Nil uses a process-wide one.
 	keyLog *keyUnavailableLog
+	// signIn is the optional sign-in check (signin.go). Nil = off: nothing is asked and
+	// nothing changes.
+	signIn *signInChecker
 }
 
 const (
@@ -143,12 +146,22 @@ func loadAuthConfig() (authConfig, error) {
 		jwtutil.WithJWKSCacheTTL(getEnvDuration(envJWKSCacheTTL, defaultJWKSCacheTTL)),
 		jwtutil.WithJWKSMinRefreshInterval(getEnvDuration(envJWKSMinRefresh, defaultJWKSMinRefresh)),
 		jwtutil.WithJWKSRequestTimeout(getEnvDuration(envJWKSRequestTimeout, defaultJWKSTimeout)))
-	return authConfig{
+	cfg := authConfig{
 		keys:          keys,
 		jwksURL:       jwksURL,
 		sessionCookie: getEnv(envSessionCookie, defaultSessionCookie),
 		keyLog:        newKeyUnavailableLog(),
-	}, nil
+	}
+	sc, on, err := loadSignInConfig()
+	if err != nil {
+		return authConfig{}, err
+	}
+	if on {
+		if cfg.signIn, err = newSignInChecker(sc, nil); err != nil {
+			return authConfig{}, err
+		}
+	}
+	return cfg, nil
 }
 
 // getEnvDuration reads a time.Duration from the environment, falling back to the
@@ -338,6 +351,16 @@ func queryTokenParam(r *http.Request) string {
 // and the User-Agent, never the value, so operators can find a stale client. Route is
 // the registered pattern, so a caller can't choose what it logs, and User-Agent is cut.
 func (a authConfig) requireBearer(next http.HandlerFunc) http.HandlerFunc {
+	return a.bearer(next, false)
+}
+
+// requireBearerStream is requireBearer plus the optional sign-in check (signin.go), for the routes that
+// keep a stream open. With no address configured it is requireBearer.
+func (a authConfig) requireBearerStream(next http.HandlerFunc) http.HandlerFunc {
+	return a.bearer(next, true)
+}
+
+func (a authConfig) bearer(next http.HandlerFunc, signInCheck bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if param := queryTokenParam(r); param != "" {
 			slogWarnCtx(r.Context(), "sse-proxy", "refused a token in the query string",
@@ -365,8 +388,32 @@ func (a authConfig) requireBearer(next http.HandlerFunc) http.HandlerFunc {
 			_ = response.Unauthorized(w, jwtutil.ErrTokenInvalid)
 			return
 		}
+		// The optional sign-in check (signin.go): the person's token is shown to the configured
+		// address. A token that no longer counts is refused with that address's own body; no clear
+		// answer is a 503 and the stream is not opened.
+		var watch *signInWatch
+		if signInCheck && a.signIn != nil {
+			ans, entry := a.signIn.checkAtOpen(r.Context(), token)
+			switch ans.kind {
+			case signInRefused:
+				a.signIn.refusals.Add(r.Context(), 1)
+				slogInfoCtx(r.Context(), "sse-proxy", "refused: the sign-in check refused the token", slog.String("route", r.Pattern), slog.String("cause", truncate(ans.cause, 64)))
+				ans.writeRefusal(w)
+				return
+			case signInUnknown:
+				slogWarnCtx(r.Context(), "sse-proxy", "refused: the sign-in check gave no clear answer", slog.String("route", r.Pattern))
+				w.Header().Set("Retry-After", "5")
+				_ = response.ServiceUnavailable(w, fmt.Errorf("the sign-in check is not answering; try again"))
+				return
+			}
+			watch = &signInWatch{checker: a.signIn, entry: entry}
+			defer a.signIn.release(entry)
+		}
 		ctx := withUserInfo(r.Context(), claims.UserInfo)
 		ctx = withTokenExpiry(ctx, claims.ExpiresAt.Time)
+		if watch != nil {
+			ctx = withSignInWatch(ctx, watch)
+		}
 		next(w, r.WithContext(ctx))
 	}
 }

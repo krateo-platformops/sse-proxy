@@ -1352,9 +1352,23 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 			rescope = t.C
 		}
 
+		// sign-in check (signin.go, off unless an address is configured): ONE loop per token asks
+		// about it while any of its streams is open and tells them all at once; this stream just
+		// waits for that word. Nothing here asks anything.
+		var signInEnd <-chan string
+		if sw, watching := signInWatchFrom(r.Context()); watching {
+			sub, done := sw.subscribe()
+			defer done()
+			signInEnd = sub.ch
+		}
+
 		for {
 			select {
 			case <-r.Context().Done():
+				return
+			case comment := <-signInEnd:
+				fmt.Fprintf(w, ": %s\n\n", comment)
+				flusher.Flush()
 				return
 			case <-keepalive.C:
 				// SSE comment as a keepalive ping to prevent proxy timeouts.
@@ -1402,6 +1416,8 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 type routeInfo struct {
 	pattern       string
 	authenticated bool
+	// signInCheck is true on the routes that ask the sign-in check (signin.go): /notifications and /notifications/.
+	signInCheck bool
 }
 
 // buildMux registers every route and returns the mux with the table of what it registered.
@@ -1416,6 +1432,12 @@ func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, 
 		routes = append(routes, routeInfo{pattern: pattern, authenticated: true})
 		mux.HandleFunc(pattern, auth.requireBearer(next))
 	}
+	// protectedStream is protected plus the sign-in check (a no-op while no address is configured): for the
+	// routes that keep a stream open until its token expires.
+	protectedStream := func(pattern string, next http.HandlerFunc) {
+		routes = append(routes, routeInfo{pattern: pattern, authenticated: true, signInCheck: true})
+		mux.HandleFunc(pattern, auth.requireBearerStream(next))
+	}
 	open := func(pattern string, next http.HandlerFunc) {
 		routes = append(routes, routeInfo{pattern: pattern})
 		mux.HandleFunc(pattern, next)
@@ -1423,8 +1445,8 @@ func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, 
 	protected("/events", handleEvents(cfg, client, scoper))
 	// /audit is scoped to the caller's namespaces exactly like /events.
 	protected("/audit", handleAudit(cfg, client, auditScoper))
-	protected("/notifications/", handleSSE(h, scoper))
-	protected("/notifications", handleSSE(h, scoper))
+	protectedStream("/notifications/", handleSSE(h, scoper))
+	protectedStream("/notifications", handleSSE(h, scoper))
 	open("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, "ok")
