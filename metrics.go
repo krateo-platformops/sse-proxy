@@ -47,7 +47,7 @@ func initMetrics(h *hub) (*proxyMetrics, error) {
 		"sse_proxy_events_dropped_total",
 		metric.WithDescription(
 			"Total SSE events DISCARDED because a client's buffer was full. These are lost "+
-				"permanently, not delayed: the poll cursor advances past them regardless."),
+				"permanently, not delayed: the poller counts them as sent regardless."),
 	)
 	if err != nil {
 		return nil, err

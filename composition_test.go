@@ -121,9 +121,9 @@ func compositionRowsCH(t *testing.T) *httptest.Server {
 	t.Helper()
 	now := time.Now().Unix()
 	lines := strings.Join([]string{
-		`{"ts_unix":` + itoa64(now-10) + `,"composition_id":"` + testCompositionID + `","composition_name":"devday-milan","composition_namespace":"demo-system","obj_namespace":"demo-system","reason":"Synced","type":"Normal"}`,
-		`{"ts_unix":` + itoa64(now-20) + `,"composition_id":"` + testCompositionID + `","composition_name":"","composition_namespace":"","obj_namespace":"demo-system","reason":"Old","type":"Normal"}`,
-		`{"ts_unix":` + itoa64(now-30) + `,"composition_id":"","composition_name":"","composition_namespace":"","obj_namespace":"kube-system","reason":"Pulled","type":"Normal"}`,
+		`{"ts_unix":` + itoa64(now-10) + `,"ts_nanos":"3","row_key":"3","composition_id":"` + testCompositionID + `","composition_name":"devday-milan","composition_namespace":"demo-system","obj_namespace":"demo-system","reason":"Synced","type":"Normal"}`,
+		`{"ts_unix":` + itoa64(now-20) + `,"ts_nanos":"2","row_key":"2","composition_id":"` + testCompositionID + `","composition_name":"","composition_namespace":"","obj_namespace":"demo-system","reason":"Old","type":"Normal"}`,
+		`{"ts_unix":` + itoa64(now-30) + `,"ts_nanos":"1","row_key":"1","composition_id":"","composition_name":"","composition_namespace":"","obj_namespace":"kube-system","reason":"Pulled","type":"Normal"}`,
 	}, "\n") + "\n"
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)

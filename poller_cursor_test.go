@@ -16,7 +16,7 @@ import (
 func TestPoller_StartsLive(t *testing.T) {
 	before := time.Now()
 	p := newPoller(config{}, newHub(), nil, nil)
-	if got, want := p.lastSeenUnix, before.Add(-liveLookback-time.Second).Unix(); got < want {
+	if got, want := p.from, before.Add(-liveLookback-time.Second).Unix(); got < want {
 		t.Fatalf("cursor starts at %d, older than the %s lookback (%d)", got, liveLookback, want)
 	}
 }
@@ -26,13 +26,13 @@ func TestTick_IdleKeepsTheCursorLiveWithoutQuerying(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { queries.Add(1) }))
 	defer srv.Close()
 	p := newPoller(config{clickhouseURL: srv.URL}, newHub(), nil, srv.Client())
-	p.lastSeenUnix = 1000
+	p.from = 1000
 
 	now := time.Unix(1_000_000, 0)
 	p.tick(context.Background(), now)
 
-	if want := now.Add(-liveLookback).Unix(); p.lastSeenUnix != want {
-		t.Fatalf("idle cursor = %d, want %d", p.lastSeenUnix, want)
+	if want := now.Add(-liveLookback).Unix() + 1; p.from != want {
+		t.Fatalf("idle start = %d, want %d", p.from, want)
 	}
 	if queries.Load() != 0 {
 		t.Fatalf("idle tick ran %d queries", queries.Load())
@@ -43,10 +43,10 @@ func TestTick_IdleKeepsTheCursorLiveWithoutQuerying(t *testing.T) {
 func TestTick_IdleNeverMovesTheCursorBack(t *testing.T) {
 	p := newPoller(config{}, newHub(), nil, nil)
 	now := time.Unix(1_000_000, 0)
-	p.lastSeenUnix = now.Unix() - 1
+	p.from = now.Unix() - 1
 	p.tick(context.Background(), now)
-	if p.lastSeenUnix != now.Unix()-1 {
-		t.Fatalf("cursor moved back to %d", p.lastSeenUnix)
+	if p.from != now.Unix()-1 {
+		t.Fatalf("start moved back to %d", p.from)
 	}
 }
 
@@ -60,12 +60,12 @@ func TestTick_PollsFromTheCursorWhenAClientIsConnected(t *testing.T) {
 	h := newHub()
 	h.register(&client{ch: make(chan sseMessage, 1)})
 	p := newPoller(config{clickhouseURL: srv.URL}, h, nil, srv.Client())
-	p.lastSeenUnix = 1791963426
+	p.from = 1791963426
 
 	p.tick(context.Background(), time.Now())
 
 	q, _ := query.Load().(string)
-	if !strings.Contains(q, fmt.Sprint(p.lastSeenUnix+1)) {
+	if !strings.Contains(q, fmt.Sprintf("Timestamp >= toDateTime64(%d, 9)", p.from)) {
 		t.Fatalf("query doesn't start from the cursor: %q", q)
 	}
 }
@@ -98,7 +98,7 @@ func TestNewClient_HoldsAFullPoll(t *testing.T) {
 }
 
 func TestPollSQL_UsesPollLimit(t *testing.T) {
-	q := fmt.Sprintf(pollSQL, int64(1), pollLimit)
+	q := pollQuery(1, rowPos{})
 	if !strings.Contains(q, fmt.Sprintf("LIMIT %d", pollLimit)) || strings.Contains(q, "%!") {
 		t.Fatalf("poll query doesn't carry pollLimit: %q", q[len(q)-60:])
 	}

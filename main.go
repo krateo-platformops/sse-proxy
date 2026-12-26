@@ -43,6 +43,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,7 +118,11 @@ type EventComposition struct {
 // ---------------------------------------------------------------------------
 
 type chRow struct {
-	TsUnix               int64  `json:"ts_unix"`
+	TsUnix int64 `json:"ts_unix"`
+	// TsNanos and RowKey place a row in the poll's order and tell it from every other (pollSQL). Only the poll selects them. They travel as
+	// strings: a JSON number does not hold 64 bits everywhere.
+	TsNanos              int64  `json:"ts_nanos,string"`
+	RowKey               uint64 `json:"row_key,string"`
 	CompositionID        string `json:"composition_id"`
 	CompositionName      string `json:"composition_name"`
 	CompositionNamespace string `json:"composition_namespace"`
@@ -255,7 +260,7 @@ func (h *hub) unregister(c *client) {
 //
 // WHY THE DROPPED COUNT MATTERS. The send is deliberately non-blocking — a slow client
 // must not stall the fan-out — so an overflowing channel silently discards. The
-// poll cursor then advances past those rows regardless (see poll), so they are lost
+// poller counts those rows as sent regardless (see pollAt), so they are lost
 // permanently rather than delayed. That combination was entered 56 times in one morning
 // on a production cluster, in bursts of 500 rows per 3s poll after an idle period, and NOTHING
 // could say how much was lost: `delivered` was incremented after the send, so it counted
@@ -406,16 +411,22 @@ func getEnv(key, fallback string) string {
 // Poller – periodically queries ClickHouse and broadcasts new events.
 // ---------------------------------------------------------------------------
 
-// pollSQL fetches K8s events from otel_logs that arrived after lastSeenUnix.
+// pollSQL reads one page of K8s events from otel_logs: from a second on, after a position, oldest first.
 //
-// The cursor predicate MUST compare the bare Timestamp column (sse-proxy#25).
+// THE ORDER is (Timestamp, row key), and the position is the last row of the page before, so a page can end inside a second and the next
+// one goes on right after it.
+//
+// THE ROW KEY is a hash of Timestamp (nanoseconds) and the whole Body. Body is the watch notification as the API server sent it, with the event's
+// uid, resourceVersion and count: a repetition of an event is another version of the object, so it has another Body and stays a row of its own.
+// Two rows with one key are the same notification stored twice (an insert that was tried again).
+//
+// The time predicates MUST compare the bare columns (sse-proxy#25).
 // It used to be `toUnixTimestamp(Timestamp) > lastSeenUnix`: a function over
 // the column defeats every index, so each 3s poll scanned ALL k8s-events rows
 // (measured on a production cluster: 730 granules / ~4.25M rows per poll, 828 polls an
-// hour, ~3.25 of ClickHouse's 4-core limit). `Timestamp >= lastSeenUnix+1`
-// selects exactly the same rows (toUnixTimestamp truncates to the second, so
-// toUnixTimestamp(ts) > N  <=>  ts >= N+1) and prunes to the newest granule
-// (EXPLAIN indexes=1: 1 part / 1 granule). poll() passes lastSeenUnix+1.
+// hour, ~3.25 of ClickHouse's 4-core limit). TimestampTime equals Timestamp cut to the second,
+// so both predicates select the same rows. Which one prunes parts and granules depends on
+// the table: the exporter's own has TimestampTime in its keys, others have Timestamp.
 // Events are stored as raw JSON in Body by the k8sobjects receiver.
 // The compositionresolver processor enriches LogAttributes with krateo.io/composition-id
 // and, from otel-collector 1.0.8, krateo.io/composition-name and
@@ -423,6 +434,8 @@ func getEnv(key, fallback string) string {
 // %%Y, %%m etc. become %Y, %m after fmt.Sprintf substitutes %d for the timestamp.
 const pollSQL = `SELECT
     toUnixTimestamp(Timestamp)                                                      AS ts_unix,
+    toString(toUnixTimestamp64Nano(Timestamp))                                      AS ts_nanos,
+    toString(cityHash64(Timestamp, Body))                                           AS row_key,
     ifNull(LogAttributes['krateo.io/composition-id'], '')                           AS composition_id,
     ifNull(LogAttributes['krateo.io/composition-name'], '')                         AS composition_name,
     ifNull(LogAttributes['krateo.io/composition-namespace'], '')                    AS composition_namespace,
@@ -443,20 +456,61 @@ const pollSQL = `SELECT
 FROM otel_logs
 WHERE ResourceAttributes['telemetry.source'] = 'k8s-events'
   AND JSONExtractString(Body, 'object', 'reason') != ''
+  AND TimestampTime >= toDateTime(%d)
   AND Timestamp >= toDateTime64(%d, 9)
-ORDER BY Timestamp ASC
+  AND (Timestamp, cityHash64(Timestamp, Body)) > (fromUnixTimestamp64Nano(toInt64(%d)), %d)
+ORDER BY Timestamp ASC, cityHash64(Timestamp, Body) ASC
 LIMIT %d
 FORMAT JSONEachRow`
 
-type poller struct {
-	cfg          config
-	hub          *hub
-	metrics      *proxyMetrics
-	client       *http.Client
-	lastSeenUnix int64
+// rowPos is a place in the poll's order. The zero value is before every row.
+type rowPos struct {
+	nanos int64
+	key   uint64
 }
 
-// pollLimit caps one poll. Each client's buffer holds a full poll, so a poll can only drop for a
+// pollQuery is the page of rows from the second `from` on, after pos.
+func pollQuery(from int64, pos rowPos) string {
+	// Everything before the position's second is behind it: let the index leave it out.
+	if s := pos.nanos / int64(time.Second); s > from {
+		from = s
+	}
+	return fmt.Sprintf(pollSQL, from, from, pos.nanos, pos.key, pollLimit)
+}
+
+// poller reads the newest events again and again and sends each one once.
+//
+// A row's Timestamp is the time the collector saw the event, and it is stored seconds later: the collector writes a batch about every five
+// seconds, a batch can end inside a second, and a batch that had to be tried again is stored after a newer one. So a poll cannot go on
+// from the newest second it has seen. It reads the last liveOverlap again and leaves out what it has sent, by row key.
+type poller struct {
+	cfg     config
+	hub     *hub
+	metrics *proxyMetrics
+	client  *http.Client
+
+	// from is the first second the stream may still send (unix). It only moves forward.
+	from int64
+	// newest is the newest second of a sent row, 0 before the first.
+	newest int64
+	// sent holds the rows that were sent, row key to second. Rows before from are dropped from it.
+	sent map[uint64]int64
+	// resume is where the next poll goes on when the last one ended before the last row; the zero value means it read them all.
+	resume rowPos
+}
+
+// liveOverlap is how far behind the newest sent event a poll reads again: a row that is stored later than that after a newer one is not on the stream (it
+// is in GET /events). It holds several batches of the collector.
+const liveOverlap = 30 * time.Second
+
+// maxPollPages caps the pages one poll reads; it goes on there next time. More than one page is needed only when the overlap holds more than pollLimit rows.
+const maxPollPages = 10
+
+// maxSentRows caps the memory of what was sent, about 1 MB. Above it the overlap gets shorter: the oldest rows are forgotten and from moves past them, so a
+// row that was sent is never sent again.
+const maxSentRows = 20000
+
+// pollLimit caps one page, and the events one poll sends. Each client's buffer holds a full poll, so a poll can only drop for a
 // client that is still behind on the previous one. With 64 slots, ordinary bursts of 68 to 257 rows
 // dropped about 1 event in 9 on a production cluster (sse-proxy#30). A full buffer is about 500 encoded
 // events per connected client.
@@ -466,7 +520,7 @@ const pollLimit = 500
 // client takes at most the rows of its composition.
 const clientBuffer = pollLimit
 
-// liveLookback is how far behind now the cursor rests while nobody is connected. It covers a row
+// liveLookback is how far behind now the start of the stream rests while nobody is connected. It covers a row
 // still on its way through the collector, and a client reconnecting after a short outage.
 //
 // The stream is live events only: history comes from GET /events. The cursor used to start an hour
@@ -481,11 +535,38 @@ func liveCursor(now time.Time) int64 {
 
 func newPoller(cfg config, h *hub, m *proxyMetrics, client *http.Client) *poller {
 	return &poller{
-		cfg:          cfg,
-		hub:          h,
-		metrics:      m,
-		client:       client,
-		lastSeenUnix: liveCursor(time.Now()),
+		cfg:     cfg,
+		hub:     h,
+		metrics: m,
+		client:  client,
+		from:    liveCursor(time.Now()) + 1,
+		sent:    map[uint64]int64{},
+	}
+}
+
+// moveFrom moves the start of the stream forward to the second s, never back, and forgets what was sent before it.
+func (p *poller) moveFrom(s int64) {
+	if s > p.from {
+		p.from = s
+	}
+	seconds := make([]int64, 0, len(p.sent))
+	for key, sec := range p.sent {
+		if sec < p.from {
+			delete(p.sent, key)
+			continue
+		}
+		seconds = append(seconds, sec)
+	}
+	if len(seconds) <= maxSentRows {
+		return
+	}
+	slices.Sort(seconds)
+	// The newest second that does not fit goes as a whole: a second that is half forgotten would be sent again.
+	p.from = seconds[len(seconds)-maxSentRows-1] + 1
+	for key, sec := range p.sent {
+		if sec < p.from {
+			delete(p.sent, key)
+		}
 	}
 }
 
@@ -502,78 +583,100 @@ func (p *poller) run(ctx context.Context) {
 	}
 }
 
-// tick polls for connected clients. With none it skips the query, and keeps the cursor live so the
-// next client starts from now and not from when the last one left.
+// tick polls for connected clients. With none it skips the query, and keeps the start live so the
+// next client starts from now and not from when the last one left. What was sent stays known, so a
+// client that comes back soon does not get it again.
 func (p *poller) tick(ctx context.Context, now time.Time) {
 	if p.hub.count() == 0 {
-		if c := liveCursor(now); c > p.lastSeenUnix {
-			p.lastSeenUnix = c
-		}
+		p.moveFrom(liveCursor(now) + 1)
+		p.resume = rowPos{}
 		return
 	}
-	p.poll(ctx)
+	p.pollAt(ctx, now)
 }
 
-func (p *poller) poll(ctx context.Context) {
-	query := fmt.Sprintf(pollSQL, p.lastSeenUnix+1, pollLimit)
-	rows, err := queryClickHouse(ctx, p.client, p.cfg, query, nil)
-	if err != nil {
-		p.metrics.incPollError(ctx)
-		slogErrorCtx(ctx, "poller", "clickhouse query failed", err)
-		return
+func (p *poller) poll(ctx context.Context) { p.pollAt(ctx, time.Now()) }
+
+func (p *poller) pollAt(ctx context.Context, now time.Time) {
+	if p.newest > 0 {
+		// Not past now: a row with a time in the future must not end the overlap for the rows of the present.
+		p.moveFrom(min(p.newest, now.Unix()) - int64(liveOverlap/time.Second))
 	}
 
-	maxTs := p.lastSeenUnix
 	// delivered counts SENDS THAT LANDED, not attempts. It used to be incremented once per
 	// row after the broadcast, which made it agree with itself whether or not anything
 	// reached a client (sse-proxy#30).
 	var delivered, dropped int64
-	for _, row := range rows {
-		if row.TsUnix > maxTs {
-			maxTs = row.TsUnix
-		}
-
-		evt := row.toSSEK8sEvent()
-		data, err := json.Marshal(evt)
+	count := 0
+	pos := p.resume
+pages:
+	for page := 0; page < maxPollPages; page++ {
+		rows, err := queryClickHouse(ctx, p.client, p.cfg, pollQuery(p.from, pos), nil)
 		if err != nil {
-			slogErrorCtx(ctx, "poller", "event marshal failed", err)
-			continue
+			p.metrics.incPollError(ctx)
+			slogErrorCtx(ctx, "poller", "clickhouse query failed", err)
+			break
 		}
-
-		// Global topic — mirrors eventsse behaviour where all events
-		// are published under the "krateo" topic. The event's namespace rides
-		// along so the hub can enforce per-client RBAC scoping at fan-out.
-		s, d := p.hub.broadcast(sseMessage{topic: globalTopic, data: data, namespace: row.ObjNamespace, ts: row.TsUnix})
-		delivered += s
-		dropped += d
-
-		// Composition-specific topic so per-composition listeners
-		// only receive their own events.
-		if row.CompositionID != "" {
-			s, d := p.hub.broadcast(sseMessage{topic: row.CompositionID, data: data, namespace: row.ObjNamespace, ts: row.TsUnix})
-			delivered += s
-			dropped += d
+		for _, row := range rows {
+			if _, done := p.sent[row.RowKey]; !done {
+				// A client's buffer holds pollLimit events: the rest waits for the next poll.
+				if count == pollLimit {
+					break pages
+				}
+				count++
+				s, d := p.send(ctx, row)
+				delivered += s
+				dropped += d
+				p.sent[row.RowKey] = row.TsUnix
+				p.newest = max(p.newest, row.TsUnix)
+			}
+			pos = rowPos{nanos: row.TsNanos, key: row.RowKey}
+		}
+		if len(rows) < pollLimit {
+			pos = rowPos{}
+			break
 		}
 	}
+	p.resume = pos
 
-	if maxTs > p.lastSeenUnix {
-		p.lastSeenUnix = maxTs
-	}
-	if len(rows) > 0 {
+	if count > 0 {
 		p.metrics.addEventsDelivered(ctx, delivered)
 		// Recorded unconditionally, including zero: a dropped counter that only appears
 		// once something is lost cannot be distinguished from one that was never wired.
 		p.metrics.addEventsDropped(ctx, dropped)
 		slogInfoCtx(ctx, "poller", "broadcasted events",
-			slog.Int("count", len(rows)),
+			slog.Int("count", count),
 			slog.Int64("delivered", delivered),
 			// On the log line too, because OTel export is DEFAULT-OFF: a counter nobody
 			// exports is unreadable, and this is the one number an operator needs during
 			// the burst rather than afterwards.
 			slog.Int64("dropped", dropped),
-			slog.Int64("last_seen", p.lastSeenUnix),
+			slog.Int64("last_seen", p.newest),
 		)
 	}
+}
+
+// send publishes one row to the clients that may see it and reports (sent, dropped).
+func (p *poller) send(ctx context.Context, row chRow) (delivered, dropped int64) {
+	data, err := json.Marshal(row.toSSEK8sEvent())
+	if err != nil {
+		slogErrorCtx(ctx, "poller", "event marshal failed", err)
+		return 0, 0
+	}
+
+	// Global topic — mirrors eventsse behaviour where all events
+	// are published under the "krateo" topic. The event's namespace rides
+	// along so the hub can enforce per-client RBAC scoping at fan-out.
+	delivered, dropped = p.hub.broadcast(sseMessage{topic: globalTopic, data: data, namespace: row.ObjNamespace, ts: row.TsUnix})
+
+	// Composition-specific topic so per-composition listeners
+	// only receive their own events.
+	if row.CompositionID != "" {
+		s, d := p.hub.broadcast(sseMessage{topic: row.CompositionID, data: data, namespace: row.ObjNamespace, ts: row.TsUnix})
+		delivered += s
+		dropped += d
+	}
+	return delivered, dropped
 }
 
 // ---------------------------------------------------------------------------
