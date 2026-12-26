@@ -38,10 +38,8 @@ func TestPollSQL_CursorIsSargable(t *testing.T) {
 	}
 }
 
-// TestPoll_PassesCursorPlusOne pins the equivalence toUnixTimestamp(ts) > N
-// <=> ts >= N+1 at the call site. Mutation: pass p.lastSeenUnix (no +1) and
-// this fails — the poller would re-broadcast the last second's events.
-func TestPoll_PassesCursorPlusOne(t *testing.T) {
+// TestPoll_PassesItsStart pins the bounds at the call site: both time columns get the first second the stream may still send.
+func TestPoll_PassesItsStart(t *testing.T) {
 	var got string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
@@ -50,11 +48,11 @@ func TestPoll_PassesCursorPlusOne(t *testing.T) {
 	defer srv.Close()
 
 	p := newPoller(config{clickhouseURL: srv.URL}, newHub(), nil, srv.Client())
-	p.lastSeenUnix = 1791963426
+	p.from = 1791963427
 	p.poll(context.Background())
 
-	if !strings.Contains(got, "Timestamp >= toDateTime64(1791963427, 9)") {
-		t.Fatalf("poll did not send cursor+1; query was:\n%s", got)
+	if !strings.Contains(got, "Timestamp >= toDateTime64(1791963427, 9)") || !strings.Contains(got, "TimestampTime >= toDateTime(1791963427)") {
+		t.Fatalf("poll did not send its start; query was:\n%s", got)
 	}
 }
 

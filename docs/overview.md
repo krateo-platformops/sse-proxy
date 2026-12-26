@@ -27,10 +27,16 @@ installed for it to have anything to serve.
 ## The poller
 
 Every **3 seconds** (`main.go`, `poller.run`) — and only while at least one SSE client
-is connected — the poller queries `otel_logs` for event rows newer than its
-`lastSeenUnix` watermark (capped at 500 rows, `pollSQL`). The stream is live events only, and
-history comes from `GET /events`: the watermark starts 30 seconds back and stays there while no
-client is connected, so the first client doesn't receive a backlog. Each row is mapped to an
+is connected — the poller queries `otel_logs` for event rows (`pollSQL`, pages of 500 rows, at most 500
+events sent per poll). The stream is live events only, and history comes from `GET /events`: the stream
+starts 30 seconds back and stays there while no client is connected, so the first client doesn't receive a backlog.
+
+A row is stored seconds after the event was seen, and not always in order. So every poll reads the last **30
+seconds before the newest sent event** again (`liveOverlap`) and leaves out what it has sent. It knows a row by a hash of
+its time and its whole body, which holds the event's uid, resource version and count, so real repetitions stay
+apart. At most 20,000 rows are remembered. A row that is stored more than 30 seconds behind a newer one, for example
+after an interruption of the store, is in `GET /events` and not on the stream. A client can therefore get an event that
+is up to 30 seconds older than the one before it; no event is sent twice. Each row is mapped to an
 `SSEK8sEvent` and broadcast twice:
 
 - under the global topic **`krateo`** (the firehose the bell listens to), and
@@ -45,11 +51,11 @@ rather than stall the fan-out. A client subscribed with `?composition_id=` recei
 only that topic; otherwise it gets every message (the browser filters by SSE event
 name). A keepalive comment goes out every 25 s to hold intermediaries open.
 
-**The hub is stateful and per-pod** — each replica has its own poller, watermark and
+**The hub is stateful and per-pod** — each replica has its own poller, memory of what was sent and
 client set. That is why the deployed chart deliberately runs **one replica**
 (`replicaCount: 1` in `clickstack-chart/charts/krateo-sse-proxy/values.yaml`): behind
 an L4 LoadBalancer a client pins to one backend, so with multiple replicas a degraded
-one breaks a fixed subset of users. The poller resumes from its watermark on restart.
+one breaks a fixed subset of users. After a restart the poller starts 30 seconds back.
 
 ## The HTTP surface
 

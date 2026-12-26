@@ -11,6 +11,12 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-26 — events that are stored late reach the live stream (1.11.2)
+A poll reads the 30 seconds before the newest sent event again and sends what it has not sent yet, known by a hash of the row's time and body
+(`liveOverlap`, `poller.sent`). So an event arrives also when it is stored after a newer one, or in a second that a poll has already seen, and a second
+with more than 500 events arrives whole, 500 per poll. What a new client gets is unchanged: the first one starts at most 30 seconds back, one that joins an open stream
+gets what comes from then on. The poll query compares `TimestampTime` too, the column of the primary key. No setting changes.
+
 ## 2026-12-25 — the sign-in check ends streams only for named causes (1.11.1)
 A `401` from the checked address ended a stream whatever its cause, so a wrong setting at the other end (an audience mismatch, a missing token) would have ended everybody's streams at the first question. Now only the causes in `SIGN_IN_CHECK_ENDING_CAUSES` (default `SessionEnded`, `TokenExpired`, `TokenInvalid`, `KeyNotPublished`) end a stream; any other cause, or none, is no answer, with a warning that names the cause (letters and digits, at most 64 characters, once a minute per cause). "The token counts" is decided by the response header of `SIGN_IN_CHECK_CLEAR_HEADER` (default `X-Snowplow-Refreshes-Cause:SubscriptionMissing`) when the answer has it, otherwise by the text of the `400` as before. The first ending answer for a token is final for the streams that hold it. The address must be snowplow 1.12.98 or later.
 

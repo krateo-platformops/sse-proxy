@@ -212,3 +212,150 @@ func TestLiveStream_WhatANewClientGets(t *testing.T) {
 	wantTaken(t, "the first client", taken(t, first), "new")
 	wantTaken(t, "a client that joins", taken(t, second), "new")
 }
+
+// Two real repetitions of an event in the same second look the same to a client and are two rows: both arrive.
+func TestLiveStream_RepetitionsStayApart(t *testing.T) {
+	f, _, c, p := liveFixture(t)
+	sec := time.Now().Unix() - 5
+	f.store(sec, "again")
+	f.store(sec, "again")
+	p.poll(context.Background())
+	wantTaken(t, "first poll", taken(t, c), "again", "again")
+}
+
+// A client that comes back after everybody had left gets what is new, not what was sent before.
+func TestLiveStream_ReturnAfterAnIdleTime(t *testing.T) {
+	f, h, c, p := liveFixture(t)
+	now := time.Now()
+	f.store(now.Unix()-5, "sent")
+	p.tick(context.Background(), now)
+	wantTaken(t, "first client", taken(t, c), "sent")
+	h.unregister(c)
+	p.tick(context.Background(), now.Add(3*time.Second))
+	f.store(now.Unix()+2, "while-away")
+	back := newClient("", nil)
+	h.register(back)
+	p.tick(context.Background(), now.Add(6*time.Second))
+	wantTaken(t, "the client that is back", taken(t, back), "while-away")
+}
+
+// The bound of the overlap: a row that is stored more than liveOverlap behind the newest sent one is not on the stream.
+func TestLiveStream_LaterThanTheOverlap(t *testing.T) {
+	f, _, c, p := liveFixture(t)
+	now := time.Now()
+	f.store(now.Unix(), "a")
+	p.pollAt(context.Background(), now)
+	later := now.Add(60 * time.Second)
+	f.store(later.Unix(), "b")
+	p.pollAt(context.Background(), later)
+	wantTaken(t, "the newest rows", taken(t, c), "a", "b")
+	f.store(later.Unix()-31, "too-late")
+	f.store(later.Unix()-30, "just-in-time")
+	p.pollAt(context.Background(), later)
+	wantTaken(t, "rows stored late", taken(t, c), "just-in-time")
+}
+
+// A row with a time in the future must not make the stream skip what comes next.
+func TestLiveStream_RowFromTheFuture(t *testing.T) {
+	f, _, c, p := liveFixture(t)
+	now := time.Now()
+	f.store(now.Unix()+3600, "future")
+	p.pollAt(context.Background(), now)
+	f.store(now.Unix(), "present")
+	p.pollAt(context.Background(), now)
+	wantTaken(t, "both", taken(t, c), "future", "present")
+	p.pollAt(context.Background(), now.Add(time.Minute))
+	wantTaken(t, "a minute later", taken(t, c))
+}
+
+// The overlap holds more rows than one page, all of them sent: a new row behind them still arrives in the next poll.
+func TestLiveStream_NewRowBehindAFullOverlap(t *testing.T) {
+	f, _, c, p := liveFixture(t)
+	now := time.Now()
+	const rows = 3 * pollLimit
+	for i := 0; i < rows; i++ {
+		f.store(now.Unix()-10, fmt.Sprintf("e%d", i))
+	}
+	for got := 0; got < rows; {
+		n := len(taken2(t, c, p, now))
+		if n == 0 {
+			t.Fatalf("the stream stopped after %d of %d events", got, rows)
+		}
+		got += n
+	}
+	f.store(now.Unix()-5, "new")
+	if got := taken2(t, c, p, now); len(got) != 1 || got[0] != "new" {
+		t.Fatalf("after a full overlap the client got %d events, want the new one", len(got))
+	}
+}
+
+func taken2(t *testing.T, c *client, p *poller, now time.Time) []string {
+	t.Helper()
+	p.pollAt(context.Background(), now)
+	return taken(t, c)
+}
+
+// An overlap with more rows than maxPollPages pages hold: the poll goes on where it stopped, so it does not read the same pages for ever.
+func TestLiveStream_OverlapLongerThanOnePoll(t *testing.T) {
+	f, _, c, p := liveFixture(t)
+	now := time.Now()
+	const rows = maxPollPages*pollLimit + 200
+	for i := 0; i < rows; i++ {
+		f.store(now.Unix()-10, fmt.Sprintf("e%d", i))
+	}
+	for i := 0; i < maxPollPages+1; i++ {
+		taken2(t, c, p, now)
+	}
+	f.store(now.Unix(), "new")
+	var got []string
+	for i := 0; i < 3; i++ {
+		got = append(got, taken2(t, c, p, now)...)
+	}
+	wantTaken(t, "after a very full overlap", got, "new")
+}
+
+// After a failed query the stream goes on where it was, also between two pages.
+func TestLiveStream_FailedQuery(t *testing.T) {
+	f, _, c, p := liveFixture(t)
+	now := time.Now()
+	for i := 0; i < pollLimit; i++ {
+		f.store(now.Unix()-10, fmt.Sprintf("e%d", i))
+	}
+	f.store(now.Unix()-9, "last")
+	f.fail[1], f.fail[3] = true, true
+	if got := taken2(t, c, p, now); len(got) != 0 {
+		t.Fatalf("a failed poll sent %d events", len(got))
+	}
+	if got := taken2(t, c, p, now); len(got) != pollLimit {
+		t.Fatalf("the page before the failed one: %d events, want %d", len(got), pollLimit)
+	}
+	wantTaken(t, "the poll after", taken2(t, c, p, now), "last")
+	wantTaken(t, "and nothing again", taken2(t, c, p, now))
+}
+
+// The memory of what was sent is bounded in time (the overlap) and in number (maxSentRows), and a row that was sent never comes back.
+func TestLiveStream_MemoryIsBounded(t *testing.T) {
+	p := newPoller(config{}, newHub(), nil, nil)
+	now := time.Now().Unix()
+	p.sent[1], p.sent[2] = now-100, now
+	p.moveFrom(now - 30)
+	if _, old := p.sent[1]; old || len(p.sent) != 1 {
+		t.Fatalf("rows before the overlap are kept: %v", p.sent)
+	}
+	p.sent = map[uint64]int64{}
+	for i := 0; i < maxSentRows+500; i++ {
+		p.sent[uint64(i)] = now - 20 + int64(i/2000) // 2000 rows a second, the oldest first
+	}
+	p.moveFrom(now - 30)
+	if len(p.sent) > maxSentRows || len(p.sent) < maxSentRows-2000 {
+		t.Fatalf("%d rows are kept, want at most %d", len(p.sent), maxSentRows)
+	}
+	for _, sec := range p.sent {
+		if sec < p.from {
+			t.Fatalf("a row of second %d is kept, the stream starts at %d", sec, p.from)
+		}
+	}
+	if p.from != now-19 {
+		t.Fatalf("the stream starts at %d, want %d: the second that does not fit goes as a whole", p.from, now-19)
+	}
+}
