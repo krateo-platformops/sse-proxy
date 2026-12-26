@@ -50,6 +50,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
@@ -866,14 +868,19 @@ func postClickHouse(ctx context.Context, client *http.Client, cfg config, query 
 //   - composition_id: when present, only events for that composition are
 //     returned (server-side filter). MUST be a UUID. Absent ⇒ all events
 //     (the dashboard "all activity" view, the original behaviour).
+//   - reason: when present, only events with exactly this reason. At most
+//     maxReasonLength bytes, valid UTF-8 without control characters.
+//   - involved_object_uid: when present, only events about the object with this
+//     uid (involvedObject.uid). MUST be a UUID.
 //   - limit: max rows to return; defaults to and is capped at defaultEventsLimit.
 //   - window: how far back to look, as a Go duration ("6h", "90m"). Defaults to
 //     EVENTS_DEFAULT_WINDOW and is capped at EVENTS_MAX_WINDOW. Every query is
 //     time-bounded; there is no unbounded form.
 //
-// SQL-injection safety: composition_id and limit are NEVER concatenated into
-// the SQL. composition_id is strictly validated as a UUID and then bound as a
-// ClickHouse query parameter ({composition_id:String}); limit is parsed to a
+// SQL-injection safety: no value is EVER concatenated into the SQL.
+// composition_id and involved_object_uid are strictly validated as UUIDs and
+// then bound as ClickHouse query parameters ({composition_id:String},
+// {involved_object_uid:String}), reason as {reason:String}; limit is parsed to a
 // bounded integer and bound as {limit:UInt32}; the window start is bound as
 // {since:Int64}.
 // ---------------------------------------------------------------------------
@@ -883,7 +890,8 @@ const defaultEventsLimit = 200
 
 // compositionPredicatePlaceholder is replaced (via strings.Replace, NOT
 // fmt.Sprintf — the template contains literal ClickHouse % format directives)
-// with either an empty string or compositionIDFilter.
+// with either an empty string or the caller's optional filters: compositionIDFilter,
+// reasonFilter, involvedObjectUIDFilter.
 const compositionPredicatePlaceholder = "/*COMPOSITION_PREDICATE*/"
 
 // namespacePredicatePlaceholder is replaced with either an empty string (no
@@ -970,6 +978,28 @@ FORMAT JSONEachRow`
 // and Pod events — the largest single source — stay unattributed. That needs the
 // label propagated into pod templates, or the collector to walk ownerReferences.
 const compositionIDFilter = "\n  AND LogAttributes['krateo.io/composition-id'] = {composition_id:String}"
+
+// reasonFilter compares the event's reason exactly.
+const reasonFilter = "\n  AND JSONExtractString(Body, 'object', 'reason') = {reason:String}"
+
+// involvedObjectUIDFilter compares the uid of the object the event is about, exactly.
+//
+// The SECOND predicate decides. The FIRST one is only there to read less: a body with this uid holds its last group as a word, and a table with a text
+// index over lower(Body) skips every granule without that word. Without such an index it spares the JSON parsing of the other rows.
+const involvedObjectUIDFilter = "\n  AND hasToken(lower(Body), {involved_object_uid_word:String})" +
+	"\n  AND JSONExtractString(Body, 'object', 'involvedObject', 'uid') = {involved_object_uid:String}"
+
+// maxReasonLength is the longest reason the Kubernetes API accepts in an events.k8s.io/v1 Event, in bytes.
+const maxReasonLength = 128
+
+// clickhouseReasonParam checks a reason and writes it as a ClickHouse query parameter. ClickHouse reads the value of a parameter with backslash
+// escapes, so a backslash is doubled; control characters, which would end the value, are refused.
+func clickhouseReasonParam(reason string) (string, error) {
+	if len(reason) > maxReasonLength || !utf8.ValidString(reason) || strings.ContainsFunc(reason, unicode.IsControl) {
+		return "", fmt.Errorf("reason must be at most %d bytes of UTF-8 without control characters", maxReasonLength)
+	}
+	return strings.ReplaceAll(reason, `\`, `\\`), nil
+}
 
 // namespaceFilter is the predicate appended when the caller is RBAC-scoped to
 // a set of namespaces (see rbac.go). The set is bound as a ClickHouse
@@ -1118,7 +1148,8 @@ func parseWindow(raw string, def, max time.Duration) (time.Duration, error) {
 // buildEventsQuery returns the SQL and the bound ClickHouse parameters for the
 // given request query values, RBAC scope (nil scope or allowAll ⇒ no namespace
 // predicate) and window start (unix seconds). It returns an error when
-// composition_id is present but not a valid UUID, when a scoped namespace is not
+// composition_id or involved_object_uid is present but not a valid UUID, when
+// reason is not acceptable (clickhouseReasonParam), when a scoped namespace is not
 // a valid RFC 1123 label (which cannot happen for names obtained from the K8s
 // API — defence in depth), or when since is not positive: every /events query
 // is time-bounded, and there is deliberately no way to build one that is not.
@@ -1139,6 +1170,22 @@ func buildEventsQuery(q url.Values, scope *nsScope, since int64) (string, map[st
 		}
 		predicate = compositionIDFilter
 		params["composition_id"] = cid
+	}
+	if reason := q.Get("reason"); reason != "" {
+		p, err := clickhouseReasonParam(reason)
+		if err != nil {
+			return "", nil, err
+		}
+		predicate += reasonFilter
+		params["reason"] = p
+	}
+	if uid := q.Get("involved_object_uid"); uid != "" {
+		if !uuidRe.MatchString(uid) {
+			return "", nil, fmt.Errorf("involved_object_uid must be a UUID")
+		}
+		predicate += involvedObjectUIDFilter
+		params["involved_object_uid"] = uid
+		params["involved_object_uid_word"] = strings.ToLower(uid[strings.LastIndexByte(uid, '-')+1:])
 	}
 
 	nsPredicate := ""
@@ -1312,7 +1359,7 @@ func handleEvents(cfg config, client *http.Client, scoper *rbacScoper) http.Hand
 		}
 
 		now := time.Now()
-		// Validate the request (400 on a bad composition_id) before any
+		// Validate the request (400 on a bad filter) before any
 		// ClickHouse work; the windowed runner rebuilds per window.
 		if _, _, err := buildEventsQuery(r.URL.Query(), scope, now.Add(-window).Unix()); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)

@@ -11,6 +11,11 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-26 — `GET /events` can be filtered by reason and by object (1.12.0)
+Two optional parameters: `reason` (exact, at most 128 bytes, the limit of the Kubernetes events API) and `involved_object_uid` (a UUID). They apply before the
+limit of 200 rows, in every window, and combine with `composition_id`, `window` and `limit`. The namespace rule applies as before. Without them the query
+is the same, letter by letter (`testdata/events_queries.sql`). A backslash in `reason` is doubled for ClickHouse, which reads parameters with escapes.
+
 ## 2026-12-26 — events that are stored late reach the live stream (1.11.2)
 A poll reads the 30 seconds before the newest sent event again and sends what it has not sent yet, known by a hash of the row's time and body
 (`liveOverlap`, `poller.sent`). So an event arrives also when it is stored after a newer one, or in a second that a poll has already seen, and a second

@@ -19,8 +19,14 @@ Returns recent Kubernetes events as a JSON array of `SSEK8sEvent`, newest first.
 | Query param | Constraint | Effect |
 |---|---|---|
 | `composition_id` | must be an RFC 4122 UUID, else `400` | server-side filter on the event's `krateo.io/composition-id` attribute, which covers the composition's own events and those of the resources it manages (see [overview](./overview.md)) |
+| `reason` | at most 128 bytes of UTF-8 without control characters, else `400` | only events with exactly this reason (upper and lower case count) |
+| `involved_object_uid` | must be an RFC 4122 UUID, else `400` | only events about the object with this uid (`involvedObject.uid`). Events about a Node often carry its name there and can't be asked for this way |
 | `limit` | clamped to `[1, 200]`, default `200` | max rows |
 | `window` | a Go duration (`6h`, `90m`); default `EVENTS_DEFAULT_WINDOW` (`168h`), clamped to `EVENTS_MAX_WINDOW` (`168h`, `otel_logs`' TTL); unparseable or non-positive ⇒ `400` | how far back to look. Without it the read covers everything the table retains, as before reads were bounded, so existing callers need no change; pass a narrower window for less history or a cheaper read. Every query is time-bounded; there is no unbounded form |
+
+The filters can be combined with each other, with `window` and with `limit`; an empty value is no filter. They apply before the
+limit, so an event is found also behind more than 200 newer ones. To look for one event of one object, pass both `reason` and
+`involved_object_uid`.
 
 All params are bound as ClickHouse query parameters, never concatenated into SQL.
 Auth (mandatory): `Authorization: Bearer <jwt>` or the session cookie. With RBAC
@@ -65,6 +71,9 @@ failure is still a `500`.
 - A scoped read also filters on `ResourceAttributes['k8s.namespace.name']`, which the
   `idx_res_attr_value` bloom index can prune. The exact
   `involvedObject.namespace` predicate stays as the authority on scope.
+- `involved_object_uid` also asks for the last group of the uid as a word of the body, which a text index over `lower(Body)` can
+  prune. `reason` alone has no index: when fewer than `limit` events match, the whole window is read. Pass
+  `involved_object_uid` or a narrower `window` with it.
 
 ## `GET /notifications` — the SSE stream
 

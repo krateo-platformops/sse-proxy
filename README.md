@@ -7,7 +7,8 @@ bell: it polls ClickHouse for new Kubernetes events and pushes them to connected
 
 A single-binary Go service (stdlib HTTP + one Krateo dependency): each pod runs a
 ClickHouse poller and an SSE fan-out hub. The portal's events bell opens
-`GET /notifications` (SSE) and fetches history from `GET /events` (JSON). This is the
+`GET /notifications` (SSE) and fetches history from `GET /events` (JSON), which can be
+filtered by composition, reason and object. This is the
 **source repo** — it ships only the image `ghcr.io/krateo-platformops/sse-proxy`; the
 deployed Helm chart lives in
 [`clickstack-chart`](https://github.com/krateo-platformops/clickstack-chart)
