@@ -36,6 +36,10 @@ kubectl -n krateo-system wait --for=condition=complete job/sse-proxy-events-snap
 kubectl -n krateo-system logs job/sse-proxy-events-snapshot
 ```
 
+To look for one event of one object, change the address in `job.yaml` to
+`/events?reason=<reason>&involved_object_uid=<uid>`: the filters apply before the limit, so the event is found also
+behind many newer ones. Both are optional, see [docs/api.md](../../docs/api.md).
+
 An empty array `[]` is a valid result on a quiet cluster (no Kubernetes events in the
 lookback window). Clean up with `kubectl delete -f ./job.yaml` (it also self-deletes
 after 5 minutes).

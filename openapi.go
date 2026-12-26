@@ -30,6 +30,8 @@ const openAPIDocumentTemplate = `{
         "description": "With RBAC scoping on (RBAC_SCOPING_ENABLED) rows are limited to the caller's authorized namespaces; an empty scope answers [] without a ClickHouse round trip. A request that passes its deadline answers 200 with X-Events-Status partial or timeout rather than an error. The deadline passing during scope resolution answers 200 [] with X-Events-Status timeout.",
         "parameters": [
           { "name": "composition_id", "in": "query", "required": false, "description": "Only events of this composition, and of the resources it manages. Must be an RFC 4122 UUID, else 400.", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "reason", "in": "query", "required": false, "description": "Only events with exactly this reason. At most 128 bytes of UTF-8 without control characters, else 400.", "schema": { "type": "string", "maxLength": 128 } },
+          { "name": "involved_object_uid", "in": "query", "required": false, "description": "Only events about the object with this uid (involvedObject.uid). Must be an RFC 4122 UUID, else 400.", "schema": { "type": "string", "format": "uuid" } },
           { "name": "limit", "in": "query", "required": false, "description": "Maximum rows. Out-of-range or unparseable values fall back to 200.", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 200 } },
           { "name": "window", "in": "query", "required": false, "description": "How far back to look, as a Go duration (for example 6h or 90m). Default EVENTS_DEFAULT_WINDOW (168h), clamped to EVENTS_MAX_WINDOW (168h). Unparseable or non-positive answers 400.", "schema": { "type": "string", "examples": ["6h", "90m"] } }
         ],
