@@ -424,9 +424,9 @@ func getEnv(key, fallback string) string {
 // It used to be `toUnixTimestamp(Timestamp) > lastSeenUnix`: a function over
 // the column defeats every index, so each 3s poll scanned ALL k8s-events rows
 // (measured on a production cluster: 730 granules / ~4.25M rows per poll, 828 polls an
-// hour, ~3.25 of ClickHouse's 4-core limit). TimestampTime is in the primary key and
-// the partition key (see eventsSQLTemplate) and equals Timestamp cut to the second, so
-// both predicates select the same rows and the first one prunes parts and granules.
+// hour, ~3.25 of ClickHouse's 4-core limit). TimestampTime equals Timestamp cut to the second,
+// so both predicates select the same rows. Which one prunes parts and granules depends on
+// the table: the exporter's own has TimestampTime in its keys, others have Timestamp.
 // Events are stored as raw JSON in Body by the k8sobjects receiver.
 // The compositionresolver processor enriches LogAttributes with krateo.io/composition-id
 // and, from otel-collector 1.0.8, krateo.io/composition-name and
