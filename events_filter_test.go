@@ -269,10 +269,7 @@ func TestEventsFilters_AreDescribed(t *testing.T) {
 
 // The same answers from a real ClickHouse. Skipped unless CH_TEST_URL is set (see namespace_since_clickhouse_test.go).
 func TestEventsFiltersClickHouse(t *testing.T) {
-	base := os.Getenv("CH_TEST_URL")
-	if base == "" {
-		t.Skip("CH_TEST_URL not set")
-	}
+	base := chURL(t)
 	chReset(t, base)
 	insert := func(rows []filterRow) {
 		var b strings.Builder

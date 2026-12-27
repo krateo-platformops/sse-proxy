@@ -45,6 +45,20 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      # The queries are also run against a real ClickHouse, the version the platform's charts install. The tests drop and create their own tables.
+      - name: start ClickHouse
+        run: |
+          set -euo pipefail
+          for try in 1 2 3; do timeout 300 docker pull -q "$CLICKHOUSE" && break; sleep 10; done
+          timeout 60 docker run -d --name clickhouse -p 127.0.0.1:8123:8123 -e CLICKHOUSE_SKIP_USER_SETUP=1 \
+            --ulimit nofile=262144:262144 "$CLICKHOUSE"
+          for _ in $(seq 60); do curl -sf http://127.0.0.1:8123/ping && exit 0; sleep 2; done
+          echo "::error::ClickHouse did not answer within two minutes"
+          docker logs --tail 50 clickhouse
+          exit 1
+        env:
+          CLICKHOUSE: clickhouse/clickhouse-server:26.10.3.7@sha256:739e099abd1157390960a59e4532d21781d8fde57e6e4151cb920ea02c30b1ce
+
       # -count=1 defeats the test cache: a cached PASS from an earlier run is not evidence
       # about this commit, and a cached result is indistinguishable from a fresh one in the
       # log. core-provider#208 was exactly this — tests reading files outside their module
@@ -58,6 +72,22 @@ jobs:
         run: |
           set -euo pipefail
           go test ./... -race -count=1 -v 2>&1 | tee /tmp/go-test.log
+        env:
+          CH_TEST_URL: http://127.0.0.1:8123
+
+      # Without ClickHouse, or without its address, those tests must fail and not be skipped.
+      - name: the ClickHouse tests are red without ClickHouse
+        run: |
+          set -euo pipefail
+          for url in "" http://127.0.0.1:9; do
+            rc=0
+            CH_TEST_URL="$url" go test . -race -count=1 -v -run '^TestPollClickHouse$' >/tmp/no-clickhouse.log 2>&1 || rc=$?
+            if [ "$rc" = 0 ] || ! grep -q '^--- FAIL: TestPollClickHouse ' /tmp/no-clickhouse.log; then
+              cat /tmp/no-clickhouse.log
+              echo "::error::TestPollClickHouse did not fail with CH_TEST_URL='$url'"
+              exit 1
+            fi
+          done
 
       # A suite that compiles and runs ZERO tests passes vacuously. That is not theoretical:
       # frontend had three suites dark for a day because a module-scope import side-effect
@@ -82,15 +112,19 @@ jobs:
       #   observed healthy run   318   (go test -race -count=1 -v, 2026-11-11)
       #   floor                  270   catches losing any file contributing >48 RUN lines
       #
+      # Raised when the tests against ClickHouse joined the job:
+      #   observed healthy run   487   (with ClickHouse and every optional test, 2026-12-26)
+      #   floor                  440   catches losing any file contributing >47 RUN lines
+      #
       # Raise it when the suite grows. A floor that never moves stops meaning anything, and
       # one derived from source rather than from a run is a guess wearing a calculation.
       - name: assert the suite actually ran tests
         run: |
           set -euo pipefail
           count=$(grep -c '^=== RUN' /tmp/go-test.log || true)
-          echo "test functions run: $count (observed healthy run: 318)"
-          if [ "$count" -lt 270 ]; then
-            echo "::error::only $count tests ran, floor is 270 — a suite that collects little or nothing passes vacuously (sse-proxy#28)"
+          echo "test functions run: $count (observed healthy run: 487)"
+          if [ "$count" -lt 440 ]; then
+            echo "::error::only $count tests ran, floor is 440 — a suite that collects little or nothing passes vacuously (sse-proxy#28)"
             exit 1
           fi
 

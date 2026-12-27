@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,10 +21,7 @@ func chEvent(t *testing.T, base string, nanos int64, version int, message string
 }
 
 func TestPollClickHouse(t *testing.T) {
-	base := os.Getenv("CH_TEST_URL")
-	if base == "" {
-		t.Skip("CH_TEST_URL not set")
-	}
+	base := chURL(t)
 	chReset(t, base)
 	h := newHub()
 	c := newClient("", nil)
@@ -63,10 +59,7 @@ func TestPollClickHouse(t *testing.T) {
 
 // Three days of events, two million rows: a poll reads a few granules, not the table.
 func TestPollClickHouse_ReadsTheNewestGranules(t *testing.T) {
-	base := os.Getenv("CH_TEST_URL")
-	if base == "" {
-		t.Skip("CH_TEST_URL not set")
-	}
+	base := chURL(t)
 	chReset(t, base)
 	now := time.Now().Unix()
 	const rows = 2000000
