@@ -18,6 +18,20 @@ import (
 	"time"
 )
 
+// chURL is the address of the throwaway ClickHouse. Without one the test is skipped, but not in this repository's workflow: there it fails, so a run
+// without ClickHouse is never green.
+func chURL(t *testing.T) string {
+	t.Helper()
+	base := os.Getenv("CH_TEST_URL")
+	if base == "" {
+		if os.Getenv("GITHUB_ACTIONS") == "true" {
+			t.Fatal("CH_TEST_URL is not set: the workflow runs these tests against a real ClickHouse")
+		}
+		t.Skip("CH_TEST_URL not set")
+	}
+	return base
+}
+
 func chExec(t *testing.T, base, sql string) string {
 	t.Helper()
 	resp, err := http.Post(base, "text/plain", strings.NewReader(sql))
@@ -97,10 +111,7 @@ func chVisible(t *testing.T, cfg config, scope *nsScope) (audit, events []string
 }
 
 func TestNamespaceSinceClickHouse(t *testing.T) {
-	base := os.Getenv("CH_TEST_URL")
-	if base == "" {
-		t.Skip("CH_TEST_URL not set")
-	}
+	base := chURL(t)
 	cfg := config{clickhouseURL: base, clickhouseUser: "default"}
 	chReset(t, base)
 	T := sinceT
