@@ -59,6 +59,38 @@ mandatory)`) rather than serving unauthenticated. For a local dev harness, point
 | `JWT_JWKS_MIN_REFRESH_INTERVAL` | `30s` | minimum gap between JWKS refetches on an unknown `kid` (Go duration) |
 | `JWT_JWKS_REQUEST_TIMEOUT` | `5s` | timeout for a single JWKS fetch (Go duration) |
 | `REFRESH_SESSION_COOKIE` | `krateo-session` | cookie name every authenticated path reads the token from (snowplow's convention) |
+| `TOKEN_AUDIENCE` | empty | comma list of the names this proxy is called by as the recipient of a token, each `<service>.<namespace>`, compared exactly. See below |
+
+### A token's audience (`audience.go`)
+
+sse-proxy checks a token's `aud` as snowplow does, on every route that takes a token, from the header and from the cookie:
+
+| `aud` of the token | Answer |
+|---|---|
+| none (every sign-in token of authn), or `null` | accepted |
+| a string or a list with at least one name of `TOKEN_AUDIENCE` | accepted |
+| only other names, an empty string or an empty list | `401`, cause `TokenAudienceMismatch` |
+| any other type | `401`, an invalid token |
+
+With `TOKEN_AUDIENCE` empty the proxy has no name, so every token that carries an `aud` is refused. (snowplow, whose
+variable of the same name takes one name, checks nothing when it is empty.) A name with whitespace inside stops the start.
+Set it to the name the caller asks authn for, usually the Service's: a caller that exchanges a token for this proxy and
+the proxy itself must use the same name.
+
+**A further name is for a service that passes its callers' tokens on.** Such a service sends sse-proxy the token it was
+called with, and a caller's token that names only that service is refused here. What an entry means: every token issued for
+that other service is then accepted here too, also when it is sent to sse-proxy directly. The better way is a token that
+names both services in its `aud`; it needs no entry.
+
+A refusal logs the warning `refused: the token was issued for another recipient` with `reason` `audience_mismatch` and the
+route, at most once a minute with the number held back, and nothing from the token. The counter
+`sse_proxy_token_refusals_total` has every refusal, with the same `reason`. A page that swallows the `401` of a service it
+reads through another one can show an empty list: these two explain it. The start line holds the number of names
+(`token_audiences`).
+
+**With the [sign-in check](#sign-in-check-signingo--opt-in-off-by-default) on**, the token of a stream is also shown to
+the checked address. An address that checks audiences refuses a token issued only for sse-proxy, which is no clear answer
+there, so such a stream is not opened (`503`). Sign-in tokens, without `aud`, are not affected.
 
 ## RBAC scoping (`rbac.go`) — opt-in, off by default
 

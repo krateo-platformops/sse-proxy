@@ -118,7 +118,8 @@ Also served at `/notifications/`. Response is `text/event-stream` with
 Credentials, in order: `Authorization: Bearer` header, then the session cookie
 (`krateo-session`). A request with `access_token` or `token` in the query string gets 401
 even with valid credentials, because a URL reaches access logs and spans. CORS preflights
-are answered before authentication. Slow consumers drop messages (a buffer of one full poll, 500 messages) rather than stall the
+are answered before authentication. A token issued for another recipient (its `aud` lists no name of
+[`TOKEN_AUDIENCE`](./configuration.md#a-tokens-audience-audiencego)) gets 401 on every route; a sign-in token has no `aud`. Slow consumers drop messages (a buffer of one full poll, 500 messages) rather than stall the
 hub.
 
 ### How long a stream lasts
@@ -187,6 +188,7 @@ reconstructs the shape from the flattened ClickHouse row.
 | Condition | Response |
 |---|---|
 | missing/invalid/expired JWT, or a correctly signed one without an `exp` claim (auth on) | `401` (plumbing error shape; no token material echoed) |
+| a verified token issued for another recipient (`aud` without a name of `TOKEN_AUDIENCE`) | `401` with `details.causes[0].reason` `TokenAudienceMismatch` and the challenge `Bearer error="invalid_token"`; signing in again doesn't help. A WARN `refused: the token was issued for another recipient` with `reason` `audience_mismatch` and the route, at most once a minute with a suppressed count, and nothing from the token; `sse_proxy_token_refusals_total` counts each one |
 | authn's signing key unavailable (JWKS unreachable, or no key for the token's `kid`) | `503`, and a WARN `token signing key unavailable; answered 503` with `reason` (`jwks_unavailable` or `unknown_kid`) and the `kid`, at most once a minute per reason with a suppressed count. The token is never logged |
 | malformed `composition_id` or `window` | `400` |
 | `/events` deadline (`EVENTS_QUERY_TIMEOUT`, or `EVENTS_REQUEST_TIMEOUT` during scope resolution) | `200` with `X-Events-Status: partial` or `timeout` (above); `timeout` with `[]` when the scope was not resolved in time |
@@ -197,5 +199,6 @@ reconstructs the shape from the flattened ClickHouse row.
 ## Metrics (when `OTEL_METRICS_ENABLED`)
 
 `sse_proxy_connected_clients` (gauge), `sse_proxy_events_delivered_total` (counter),
-`sse_proxy_poll_errors_total` (counter) — exported over OTLP, meter
+`sse_proxy_poll_errors_total` (counter), `sse_proxy_token_refusals_total` (counter, `reason`
+`audience_mismatch`: verified tokens issued for another recipient) — exported over OTLP, meter
 `github.com/krateo-platformops/sse-proxy`.

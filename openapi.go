@@ -114,7 +114,7 @@ const openAPIDocumentTemplate = `{
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A JWT signed RS256 by authn, verified against the key set at authn's /.well-known/jwks.json (URL_AUTHN, or JWT_JWKS_URL), selected by the token's kid. The signature is always checked. exp is required and enforced (5 s leeway): a correctly signed token without exp is refused with 401, as is an expired one. iss and aud are not checked. Only RS256 is accepted, which is what authn signs; every other algorithm, including RS384, RS512, RSA-PSS, ECDSA, HMAC and none, is refused. A token that is expired or invalid answers 401; a key that cannot be fetched or is unknown answers 503. Checked first when both a header and a cookie are present."
+        "description": "A JWT signed RS256 by authn, verified against the key set at authn's /.well-known/jwks.json (URL_AUTHN, or JWT_JWKS_URL), selected by the token's kid. The signature is always checked. exp is required and enforced (5 s leeway): a correctly signed token without exp is refused with 401, as is an expired one. A token without aud, which every sign-in token is, is accepted; one with an aud is accepted only when it lists a name in TOKEN_AUDIENCE on the server, else 401 with the cause TokenAudienceMismatch. iss is not checked. Only RS256 is accepted, which is what authn signs; every other algorithm, including RS384, RS512, RSA-PSS, ECDSA, HMAC and none, is refused. A token that is expired or invalid answers 401; a key that cannot be fetched or is unknown answers 503. Checked first when both a header and a cookie are present."
       },
       "sessionCookie": {
         "type": "apiKey",
@@ -131,7 +131,7 @@ const openAPIDocumentTemplate = `{
     },
     "responses": {
       "BadRequest": { "description": "A malformed composition_id or window.", "content": { "text/plain": { "schema": { "type": "string" } } } },
-      "Unauthorized": { "description": "No credentials, an expired or invalid token, or a token in the query string.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } },
+      "Unauthorized": { "description": "No credentials, an expired or invalid token, a token issued for another recipient (details.causes[0].reason is TokenAudienceMismatch), or a token in the query string.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } },
       "KeyUnavailable": { "description": "authn's signing key could not be fetched, or holds no key for the token's kid. Says nothing about the token.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } },
       "CallerClosed": { "description": "The caller went away before the answer. No body." },
       "InternalError": { "description": "ClickHouse or RBAC scope resolution failed. The server fails closed: it never widens access on an error.", "content": { "text/plain": { "schema": { "type": "string", "const": "internal error" } } } }
@@ -146,6 +146,13 @@ const openAPIDocumentTemplate = `{
           "status": { "type": "string", "examples": ["Failure"] },
           "message": { "type": "string" },
           "reason": { "type": "string" },
+          "details": {
+            "type": "object",
+            "description": "Present only when the refusal has a cause of its own.",
+            "properties": {
+              "causes": { "type": "array", "items": { "type": "object", "properties": { "reason": { "type": "string", "examples": ["TokenAudienceMismatch"] }, "message": { "type": "string" } } } }
+            }
+          },
           "code": { "type": "integer" }
         }
       },
