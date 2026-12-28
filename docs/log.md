@@ -11,6 +11,17 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-28 — a token's audience is checked, as in snowplow (1.12.1)
+A token that carries an `aud` is accepted only when it lists a name in the new variable `TOKEN_AUDIENCE`; otherwise the answer is `401` with the cause
+`TokenAudienceMismatch`. A token without `aud`, which every sign-in token is, is accepted as before. The check is in `validate` (`auth.go`), the one place
+that reads a token, so it holds on every route, for the header and the cookie. With `TOKEN_AUDIENCE` empty every token with an `aud` is refused, so a
+service that calls sse-proxy with a token issued for it needs the variable set in the same step. A refusal is logged and counted
+(`sse_proxy_token_refusals_total`, `reason` `audience_mismatch`) ([configuration](./configuration.md#a-tokens-audience-audiencego)).
+
+## 2026-12-27 — `GET /audit` reads the current names of the outcome and of the object (1.12.1)
+`outcome`, `resourceGroup`, `resourceVersion`, `resource` and `resourceName` come from `krateo.audit.outcome` and `krateo.audit.object_ref.*`; a record that has
+only the older names is read under those (`auditSQLTemplate`). No field, parameter or setting changes, and the namespace rule applies as before.
+
 ## 2026-12-26 — `GET /events` can be filtered by reason and by object (1.12.0)
 Two optional parameters: `reason` (exact, at most 128 bytes, the limit of the Kubernetes events API) and `involved_object_uid` (a UUID). They apply before the
 limit of 200 rows, in every window, and combine with `composition_id`, `window` and `limit`. The namespace rule applies as before. Without them the query

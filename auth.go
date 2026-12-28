@@ -38,6 +38,8 @@ import (
 
 	"github.com/krateo-platformops/plumbing/http/response"
 	"github.com/krateo-platformops/plumbing/jwtutil"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 )
 
 // ---------------------------------------------------------------------------
@@ -99,6 +101,14 @@ type authConfig struct {
 	// signIn is the optional sign-in check (signin.go). Nil = off: nothing is asked and
 	// nothing changes.
 	signIn *signInChecker
+	// audiences are the names this proxy is called by as the recipient of a token (audience.go).
+	// Empty: a token that carries an "aud" is refused.
+	audiences []string
+	// audienceLog rate-limits the warning for a token meant for another recipient. Nil uses a
+	// process-wide one.
+	audienceLog *logThrottle
+	// audienceRefusals counts those refusals. Nil counts nothing.
+	audienceRefusals metric.Int64Counter
 }
 
 const (
@@ -146,11 +156,23 @@ func loadAuthConfig() (authConfig, error) {
 		jwtutil.WithJWKSCacheTTL(getEnvDuration(envJWKSCacheTTL, defaultJWKSCacheTTL)),
 		jwtutil.WithJWKSMinRefreshInterval(getEnvDuration(envJWKSMinRefresh, defaultJWKSMinRefresh)),
 		jwtutil.WithJWKSRequestTimeout(getEnvDuration(envJWKSRequestTimeout, defaultJWKSTimeout)))
+	audiences, err := parseTokenAudiences(getEnv(envTokenAudience, ""))
+	if err != nil {
+		return authConfig{}, err
+	}
+	audienceRefusals, err := newAudienceRefusals(otel.GetMeterProvider().Meter(meterName))
+	if err != nil {
+		return authConfig{}, err
+	}
 	cfg := authConfig{
 		keys:          keys,
 		jwksURL:       jwksURL,
 		sessionCookie: getEnv(envSessionCookie, defaultSessionCookie),
 		keyLog:        newKeyUnavailableLog(),
+		audiences:     audiences,
+		audienceLog:   newLogThrottle(time.Minute),
+
+		audienceRefusals: audienceRefusals,
 	}
 	sc, on, err := loadSignInConfig()
 	if err != nil {
@@ -211,13 +233,16 @@ func (a authConfig) tokenFromRequestHeaderOrCookie(r *http.Request) (string, boo
 
 // validate verifies the token exactly as snowplow does: stateless RS256
 // signature verification, resolving authn's public key by the token's "kid"
-// through the JWKS key source (exp required and enforced with a 5s leeway; iss/aud not checked).
+// through the JWKS key source (exp required and enforced with a 5s leeway; iss not checked).
+// A token without "aud" is accepted; one with an "aud" only when it lists one of a.audiences
+// (audience.go), else the error is jwtutil.ErrAudienceMismatch. It is the only place that reads a
+// token (TestAudience_OnePlaceReadsTokens).
 // The returned UserInfo carries the username + groups from the verified claims,
 // and kid is the "kid" the token asked the key source for ("" when the token
 // has none, or was refused before a key was looked up).
 func (a authConfig) validate(token string) (claims jwtutil.KrateoClaims, kid string, err error) {
 	rec := &kidRecorder{inner: a.keys}
-	claims, err = jwtutil.ValidateClaimsWithKeySource(rec, token)
+	claims, err = jwtutil.ValidateClaimsWithKeySource(rec, token, jwtutil.WithAudience(a.audiences...))
 	return claims, rec.kid, err
 }
 
@@ -239,11 +264,16 @@ func (k *kidRecorder) PublicKey(kid string) (*rsa.PublicKey, error) {
 // unreachable / unknown kid) is a transient 503 that says nothing about the
 // token — mirroring snowplow, so an authn outage does not masquerade as a bad
 // credential. The 503 is also logged (logKeyUnavailable): it is our fault, and
-// before it was logged nowhere.
+// before it was logged nowhere. A token meant for another recipient is a 401 with a cause of its own
+// (refuseAudience); its error also matches ErrTokenInvalid, so it is looked at before that.
 func (a authConfig) writeAuthError(w http.ResponseWriter, r *http.Request, kid string, err error) {
 	if errors.Is(err, jwtutil.ErrKeyUnavailable) {
 		a.logKeyUnavailable(r, kid, err)
 		_ = response.ServiceUnavailable(w, err)
+		return
+	}
+	if errors.Is(err, jwtutil.ErrAudienceMismatch) {
+		a.refuseAudience(w, r)
 		return
 	}
 	_ = response.Unauthorized(w, err)
@@ -424,5 +454,6 @@ func (a authConfig) logStatus() {
 	slogInfo("sse-proxy", "auth ENFORCED (RS256/JWKS, mandatory); token via Authorization header or cookie",
 		slog.String("jwks_url", a.jwksURL),
 		slog.String("session_cookie", a.sessionCookie),
+		slog.Int("token_audiences", len(a.audiences)),
 	)
 }

@@ -100,6 +100,10 @@ spec:
             # also backs RBAC scoping, whose identity comes from the verified token.
             - name: URL_AUTHN
               value: "http://authn.krateo-system.svc.cluster.local:8082"
+            # The names this proxy is called by as the recipient of a token, <service>.<namespace>: a token
+            # that carries an "aud" is accepted only when it lists one of them. Sign-in tokens carry none.
+            - name: TOKEN_AUDIENCE
+              value: "krateo-sse-proxy.krateo-system"
             # Server-side multi-tenant scoping: filter events by the caller's
             # RBAC-authorized namespaces (SubjectAccessReview-derived, fail-closed).
             - name: RBAC_SCOPING_ENABLED
