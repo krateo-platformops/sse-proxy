@@ -75,6 +75,23 @@ failure is still a `500`.
   prune. `reason` alone has no index: when fewer than `limit` events match, the whole window is read. Pass
   `involved_object_uid` or a narrower `window` with it.
 
+## `GET /audit` — audit records
+
+Returns recent audit records as a JSON array, newest first; `limit` as for `/events`. The fields are described in
+`GET /openapi.json`. The outcome and the object of a record are read under their current names, and under the older
+ones for a record that has only those:
+
+| Field | Attribute | Older attribute |
+|---|---|---|
+| `outcome` | `krateo.audit.outcome` | `outcome` |
+| `resourceGroup` | `krateo.audit.object_ref.api_group` | `k8s.resource.group` |
+| `resourceVersion` | `krateo.audit.object_ref.api_version` | `k8s.resource.version` |
+| `resource` | `krateo.audit.object_ref.resource` | `k8s.resource.resource` |
+| `resourceName` | `krateo.audit.object_ref.name` | `k8s.resource.name` |
+
+`outcome` is `success`, `failure`, `denied` or `unknown` (the result of the call is not known). It is empty for a record
+written before a change was made: the result of that change is a record of its own.
+
 ## `GET /notifications` — the SSE stream
 
 Also served at `/notifications/`. Response is `text/event-stream` with

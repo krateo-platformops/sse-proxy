@@ -222,7 +222,7 @@ const openAPIDocumentTemplate = `{
           "resource": { "type": "string" },
           "resourceName": { "type": "string" },
           "namespace": { "type": "string", "description": "Empty for a cluster-scoped record." },
-          "outcome": { "type": "string" },
+          "outcome": { "type": "string", "description": "success, failure, denied, or unknown (the result of the call is not known). Empty for a record written before a change was made: its result is a record of its own." },
           "statusCode": { "type": "string" },
           "message": { "type": "string" },
           "traceId": { "type": "string" },

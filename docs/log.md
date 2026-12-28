@@ -11,6 +11,10 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-27 — `GET /audit` reads the current names of the outcome and of the object (1.12.1)
+`outcome`, `resourceGroup`, `resourceVersion`, `resource` and `resourceName` come from `krateo.audit.outcome` and `krateo.audit.object_ref.*`; a record that has
+only the older names is read under those (`auditSQLTemplate`). No field, parameter or setting changes, and the namespace rule applies as before.
+
 ## 2026-12-26 — `GET /events` can be filtered by reason and by object (1.12.0)
 Two optional parameters: `reason` (exact, at most 128 bytes, the limit of the Kubernetes events API) and `involved_object_uid` (a UUID). They apply before the
 limit of 200 rows, in every window, and combine with `composition_id`, `window` and `limit`. The namespace rule applies as before. Without them the query

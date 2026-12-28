@@ -49,18 +49,21 @@ const (
 // (resource_group, resource_version, resource_name, status_code, trace_id,
 // session_id), so those fields were always empty in /audit responses.
 // TestAuditSQLAliasesMatchRecordKeys keeps the two in step.
+//
+// The outcome and the object are read under their current names (krateo.audit.outcome,
+// krateo.audit.object_ref.*); a row that has only the older name is read under that one.
 const auditSQLTemplate = `SELECT
     formatDateTime(toDateTime(Timestamp), '%Y-%m-%dT%H:%i:%SZ', 'UTC')        AS timestamp,
     ifNull(nullIf(LogAttributes['user.name'], ''), LogAttributes['enduser.id']) AS user,
     ifNull(LogAttributes['user.roles'], '')                                   AS roles,
     ifNull(LogAttributes['krateo.action'], '')                                AS action,
     ifNull(LogAttributes['http.request.method'], '')                          AS verb,
-    ifNull(LogAttributes['k8s.resource.group'], '')                           AS resourceGroup,
-    ifNull(LogAttributes['k8s.resource.version'], '')                         AS resourceVersion,
-    ifNull(LogAttributes['k8s.resource.resource'], '')                        AS resource,
-    ifNull(LogAttributes['k8s.resource.name'], '')                            AS resourceName,
+    if(LogAttributes['krateo.audit.object_ref.api_group'] != '', LogAttributes['krateo.audit.object_ref.api_group'], LogAttributes['k8s.resource.group']) AS resourceGroup,
+    if(LogAttributes['krateo.audit.object_ref.api_version'] != '', LogAttributes['krateo.audit.object_ref.api_version'], LogAttributes['k8s.resource.version']) AS resourceVersion,
+    if(LogAttributes['krateo.audit.object_ref.resource'] != '', LogAttributes['krateo.audit.object_ref.resource'], LogAttributes['k8s.resource.resource']) AS resource,
+    if(LogAttributes['krateo.audit.object_ref.name'] != '', LogAttributes['krateo.audit.object_ref.name'], LogAttributes['k8s.resource.name']) AS resourceName,
     ifNull(LogAttributes['k8s.namespace.name'], '')                           AS namespace,
-    ifNull(LogAttributes['outcome'], '')                                      AS outcome,
+    if(LogAttributes['krateo.audit.outcome'] != '', LogAttributes['krateo.audit.outcome'], LogAttributes['outcome']) AS outcome,
     ifNull(LogAttributes['http.response.status_code'], '')                    AS statusCode,
     Body                                                                      AS message,
     TraceId                                                                   AS traceId,
