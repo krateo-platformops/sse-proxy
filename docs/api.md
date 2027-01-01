@@ -38,7 +38,7 @@ sets a different start for named namespaces).
 ### Completeness headers and the query deadline
 
 The body is always a JSON array of `SSEK8sEvent` (possibly empty). Two response headers
-say how complete it is; both are listed in `Access-Control-Expose-Headers`.
+say how complete it is; both are listed in `Access-Control-Expose-Headers`, next to `Retry-After`.
 
 | Header | Values |
 |---|---|
@@ -119,7 +119,10 @@ Credentials, in order: `Authorization: Bearer` header, then the session cookie
 (`krateo-session`). A request with `access_token` or `token` in the query string gets 401
 even with valid credentials, because a URL reaches access logs and spans. CORS preflights
 are answered before authentication. A token issued for another recipient (its `aud` lists no name of
-[`TOKEN_AUDIENCE`](./configuration.md#a-tokens-audience-audiencego)) gets 401 on every route; a sign-in token has no `aud`. Slow consumers drop messages (a buffer of one full poll, 500 messages) rather than stall the
+[`TOKEN_AUDIENCE`](./configuration.md#a-tokens-audience-audiencego)) gets 401 on every route; a sign-in token has no `aud`. With the
+[sign-in check](./configuration.md#sign-in-check-signingo--opt-in-off-by-default) on, a token issued before the person's sign-out gets
+401 (`SessionEnded`) on every route that takes one, a token of a person without a known sign-in 401 (`SessionCredentialMissing`), and 503
+when the person is blocked (`SignInBlocked`) or it cannot be told. [What a caller should do](#401-403-and-503-what-the-caller-should-do) is below. Slow consumers drop messages (a buffer of one full poll, 500 messages) rather than stall the
 hub.
 
 ### How long a stream lasts
@@ -189,12 +192,32 @@ reconstructs the shape from the flattened ClickHouse row.
 |---|---|
 | missing/invalid/expired JWT, or a correctly signed one without an `exp` claim (auth on) | `401` (plumbing error shape; no token material echoed) |
 | a verified token issued for another recipient (`aud` without a name of `TOKEN_AUDIENCE`) | `401` with `details.causes[0].reason` `TokenAudienceMismatch` and the challenge `Bearer error="invalid_token"`; signing in again doesn't help. A WARN `refused: the token was issued for another recipient` with `reason` `audience_mismatch` and the route, at most once a minute with a suppressed count, and nothing from the token; `sse_proxy_token_refusals_total` counts each one |
-| authn's signing key unavailable (JWKS unreachable, or no key for the token's `kid`) | `503`, and a WARN `token signing key unavailable; answered 503` with `reason` (`jwks_unavailable` or `unknown_kid`) and the `kid`, at most once a minute per reason with a suppressed count. The token is never logged |
+| authn's signing key unavailable (JWKS unreachable, or no key for the token's `kid`) | `503`, and a WARN `token signing key unavailable; answered 503` with `reason` (`jwks_unavailable` or `unknown_kid`) and the `kid`, at most once a minute per reason with a suppressed count. The token is never logged. The body's text is fixed; the cause is in the log |
 | malformed `composition_id` or `window` | `400` |
 | `/events` deadline (`EVENTS_QUERY_TIMEOUT`, or `EVENTS_REQUEST_TIMEOUT` during scope resolution) | `200` with `X-Events-Status: partial` or `timeout` (above); `timeout` with `[]` when the scope was not resolved in time |
 | `/audit` deadline (`AUDIT_QUERY_TIMEOUT`, or `AUDIT_REQUEST_TIMEOUT` including scope resolution) | `500`, like any `/audit` ClickHouse failure |
-| the caller went away (`/events`, `/audit`) | `499`, INFO `caller canceled`; no ERROR line; server span and ClickHouse client span `Unset`, the client span with `sse_proxy.caller_canceled=true` |
+| the caller went away (`/events`, `/audit`; every route that takes a token, while the sign-in check is waited for) | `499`, INFO `caller canceled`; no ERROR line; server span and ClickHouse client span `Unset`, the client span with `sse_proxy.caller_canceled=true` |
 | ClickHouse or RBAC-scope resolution error | `500` (fail closed — a scoping error never widens access) |
+
+### 401, 403 and 503: what the caller should do
+
+The cause is `details.causes[0].reason` in the body; "none" means that the body has no `details`. `Retry-After` is in seconds, and every route
+exposes it to cross-origin readers. The rows marked (check) exist only with the [sign-in check](./configuration.md#sign-in-check-signingo--opt-in-off-by-default) on.
+
+| Status | Cause | When | `Retry-After` | What the caller should do |
+|---|---|---|---|---|
+| `401` | none | no token, an expired or invalid one, one without `exp`, or a token in the query string | no | get a new token (sign in again) and send it in the `Authorization` header or the session cookie |
+| `401` | `TokenAudienceMismatch` | the token was issued for another recipient | no | send a token issued for sse-proxy, or a sign-in token; signing in again and sending the same kind of token doesn't help |
+| `401` | `SessionEnded` (check) | the token was issued before the person's sign-out | no | sign in again; don't send this token again |
+| `401` | `SessionCredentialMissing` (check) | no sign-in of the token's person is known, and the token is 30 s old or older, or has no `iat` | no | sign in again |
+| `401` | another one of `SIGN_IN_CHECK_ENDING_CAUSES` (check) | the token no longer counts | no | sign in again |
+| `403` | | sse-proxy itself never answers `403` | | one comes from something in front of it, such as a gateway |
+| `503` | none | the signing key for the token is not available | no | keep the token and try again, with waits that grow |
+| `503` | none (check) | it can't be told whether the token counts, or no sign-in of the token's person is known and the token is younger than 30 s | `5` | keep the token and try again after `Retry-After` |
+| `503` | `SignInBlocked` (check) | the person is blocked | `5` | don't sign in again; try again after `Retry-After`, and tell the person if it stays |
+| `503` | none; the body's `reason` is `RBACScopingDisabled` | `/audit` on a server without `RBAC_SCOPING_ENABLED` | no | don't try again; the server's configuration has to change |
+
+An open stream that is ended gets no status: the server closes it after a comment line. The caller connects again, and the answer to that is one of these.
 
 ## Metrics (when `OTEL_METRICS_ENABLED`)
 

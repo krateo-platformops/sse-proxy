@@ -1,0 +1,260 @@
+[
+ {
+  "body": "missing 'sub' query parameter\n",
+  "case": "stands",
+  "headers": {
+   "Content-Length": [
+    "30"
+   ],
+   "Content-Type": [
+    "text/plain; charset=utf-8"
+   ],
+   "Date": [
+    "Tue, 29 Dec 2026 14:59:31 GMT"
+   ],
+   "X-Content-Type-Options": [
+    "nosniff"
+   ],
+   "X-Snowplow-Refreshes-Accepts": [
+    "key"
+   ],
+   "X-Snowplow-Refreshes-Cause": [
+    "SubscriptionMissing"
+   ],
+   "X-Snowplow-Refreshes-Max-Bytes": [
+    "524288"
+   ],
+   "X-Snowplow-Refreshes-Max-Entries": [
+    "512"
+   ],
+   "X-Snowplow-Sign-In": [
+    "current"
+   ]
+  },
+  "status": 400
+ },
+ {
+  "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"token is invalid: token is for another audience\",\"reason\":\"Unauthorized\",\"code\":401,\"details\":{\"causes\":[{\"reason\":\"TokenAudienceMismatch\",\"message\":\"the bearer token was issued for another recipient; this is a configuration fault, not a login problem\"}]}}\n",
+  "case": "stands, a token for another service",
+  "headers": {
+   "Content-Length": [
+    "322"
+   ],
+   "Content-Type": [
+    "application/json"
+   ],
+   "Date": [
+    "Tue, 29 Dec 2026 14:59:31 GMT"
+   ],
+   "Www-Authenticate": [
+    "Bearer error=\"invalid_token\""
+   ],
+   "X-Snowplow-Sign-In": [
+    "current"
+   ]
+  },
+  "status": 401,
+  "json": {
+   "kind": "Status",
+   "apiVersion": "v1",
+   "status": "Failure",
+   "message": "token is invalid: token is for another audience",
+   "reason": "Unauthorized",
+   "code": 401,
+   "details": {
+    "causes": [
+     {
+      "reason": "TokenAudienceMismatch",
+      "message": "the bearer token was issued for another recipient; this is a configuration fault, not a login problem"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"the sign-in was ended after this token was issued\",\"reason\":\"Unauthorized\",\"code\":401,\"details\":{\"causes\":[{\"reason\":\"SessionEnded\",\"message\":\"the sign-in was ended; log in again\"}]}}\n",
+  "case": "ended",
+  "headers": {
+   "Content-Length": [
+    "249"
+   ],
+   "Content-Type": [
+    "application/json"
+   ],
+   "Date": [
+    "Tue, 29 Dec 2026 14:59:31 GMT"
+   ],
+   "Www-Authenticate": [
+    "Bearer error=\"invalid_token\""
+   ]
+  },
+  "status": 401,
+  "json": {
+   "kind": "Status",
+   "apiVersion": "v1",
+   "status": "Failure",
+   "message": "the sign-in was ended after this token was issued",
+   "reason": "Unauthorized",
+   "code": 401,
+   "details": {
+    "causes": [
+     {
+      "reason": "SessionEnded",
+      "message": "the sign-in was ended; log in again"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"nothing is known about this sign-in\",\"reason\":\"Unauthorized\",\"code\":401,\"details\":{\"causes\":[{\"reason\":\"SessionCredentialMissing\",\"message\":\"the session credential is missing; log in again\"}]}}\n",
+  "case": "no Secret",
+  "headers": {
+   "Content-Length": [
+    "259"
+   ],
+   "Content-Type": [
+    "application/json"
+   ],
+   "Date": [
+    "Tue, 29 Dec 2026 14:59:31 GMT"
+   ],
+   "Www-Authenticate": [
+    "Bearer error=\"invalid_token\""
+   ]
+  },
+  "status": 401,
+  "json": {
+   "kind": "Status",
+   "apiVersion": "v1",
+   "status": "Failure",
+   "message": "nothing is known about this sign-in",
+   "reason": "Unauthorized",
+   "code": 401,
+   "details": {
+    "causes": [
+     {
+      "reason": "SessionCredentialMissing",
+      "message": "the session credential is missing; log in again"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"snowplow cannot tell yet whether the sign-in still stands\",\"reason\":\"ServiceUnavailable\",\"code\":503,\"details\":{\"causes\":[{\"reason\":\"SignInUnknown\"}]}}\n",
+  "case": "nobody can tell",
+  "headers": {
+   "Content-Length": [
+    "216"
+   ],
+   "Content-Type": [
+    "application/json"
+   ],
+   "Date": [
+    "Tue, 29 Dec 2026 14:59:31 GMT"
+   ],
+   "Retry-After": [
+    "5"
+   ]
+  },
+  "status": 503,
+  "json": {
+   "kind": "Status",
+   "apiVersion": "v1",
+   "status": "Failure",
+   "message": "snowplow cannot tell yet whether the sign-in still stands",
+   "reason": "ServiceUnavailable",
+   "code": 503,
+   "details": {
+    "causes": [
+     {
+      "reason": "SignInUnknown"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"the person is blocked, and the end of the sign-in is not there yet\",\"reason\":\"ServiceUnavailable\",\"code\":503,\"details\":{\"causes\":[{\"reason\":\"SignInBlocked\"}]}}\n",
+  "case": "blocked",
+  "headers": {
+   "Content-Length": [
+    "225"
+   ],
+   "Content-Type": [
+    "application/json"
+   ],
+   "Date": [
+    "Tue, 29 Dec 2026 14:59:31 GMT"
+   ],
+   "Retry-After": [
+    "5"
+   ]
+  },
+  "status": 503,
+  "json": {
+   "kind": "Status",
+   "apiVersion": "v1",
+   "status": "Failure",
+   "message": "the person is blocked, and the end of the sign-in is not there yet",
+   "reason": "ServiceUnavailable",
+   "code": 503,
+   "details": {
+    "causes": [
+     {
+      "reason": "SignInBlocked"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"token signing key unavailable\",\"reason\":\"ServiceUnavailable\",\"code\":503}\n",
+  "case": "the server of the keys refuses",
+  "headers": {
+   "Content-Length": [
+    "138"
+   ],
+   "Content-Type": [
+    "application/json"
+   ],
+   "Date": [
+    "Tue, 29 Dec 2026 14:59:31 GMT"
+   ]
+  },
+  "status": 503,
+  "json": {
+   "kind": "Status",
+   "apiVersion": "v1",
+   "status": "Failure",
+   "message": "token signing key unavailable",
+   "reason": "ServiceUnavailable",
+   "code": 503
+  }
+ },
+ {
+  "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"token signing key unavailable\",\"reason\":\"ServiceUnavailable\",\"code\":503}\n",
+  "case": "the server of the keys is gone",
+  "headers": {
+   "Content-Length": [
+    "138"
+   ],
+   "Content-Type": [
+    "application/json"
+   ],
+   "Date": [
+    "Tue, 29 Dec 2026 14:59:31 GMT"
+   ]
+  },
+  "status": 503,
+  "json": {
+   "kind": "Status",
+   "apiVersion": "v1",
+   "status": "Failure",
+   "message": "token signing key unavailable",
+   "reason": "ServiceUnavailable",
+   "code": 503
+  }
+ }
+]

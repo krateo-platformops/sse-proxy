@@ -1,44 +1,70 @@
 package main
 
-// An optional check that a person's sign-in still stands.
+// An optional check that a person's sign-in still stands, for every route that takes a token.
 //
-// A stream is opened with a token that was valid when it was checked, and stays open until that
-// token expires. When a person ends all of their sign-ins, a stream on another device would stay
-// open until then. With SIGN_IN_CHECK_URL set, sse-proxy asks one configured address, with the
-// person's own token and WITHOUT any other parameter, whether the token still counts, when a
-// stream opens and then at an interval while it stays open.
+// With SIGN_IN_CHECK_URL set, tokens issued before a person's sign-out stop working: sse-proxy asks one
+// configured address, with the person's own token and WITHOUT any other parameter, whether the token still counts: for an
+// ordinary route when it has no answer of the last signInShareFor, for a stream whenever one opens and
+// then at an interval while it stays open.
 //
 // The documented answers (the address is whatever the operator configures; nothing here knows
 // who answers):
 //
+//	the header X-Snowplow-Sign-In: current, once and with exactly this value, on a 400, or on a 401
+//	    whose one cause is TokenAudienceMismatch (a token made out to this proxy, which the other end
+//	    does not accept for itself): the other end has looked, and the token counts. This is the ONLY
+//	    proof of it; no text and no other header is.
 //	401 with a JSON Status body whose details.causes[0].reason is one of the NAMED ending causes
 //	    (SIGN_IN_CHECK_ENDING_CAUSES): the token no longer counts. The body and the challenge are
 //	    passed on to the caller byte for byte. Any other cause, or no cause, is unknown and is logged
 //	    as a warning with the cause (a wrong setting at the other end must be seen at once, and
-//	    must not end everybody's streams).
-//	400 that says the token was accepted: the header SIGN_IN_CHECK_CLEAR_HEADER (Name:Value) when the
-//	    answer has it, which then decides; otherwise a body that says that a required query
-//	    parameter is missing. The token counts.
-//	anything else (200 with an event stream, which is closed at once, other 4xx, 5xx, a redirect,
-//	    no answer in time, a body that cannot be read): unknown.
+//	    must not end everybody's streams). A body longer than signInKeepBody goes to the request that
+//	    asked; a request that uses the answer again gets a short one with the same status and cause.
+//	401 with the one cause SessionCredentialMissing: the other end has looked and knows no sign-in of
+//	    the token's person. Not an end: the sign-in may be so new that it has not been seen yet.
+//	503 with the one cause SignInBlocked: the person is blocked. A clear no, which can be lifted.
+//	anything else (a 400 without the header, 200 with an event stream, which is closed at once, other
+//	    4xx, any other 5xx, a redirect, no answer in time, a body that cannot be read): unknown.
 //
-// The first ending answer for a token is final for the streams that hold it: a later "clear" (another
-// replica that has not seen the end yet) cannot keep them.
+// What is remembered, per token (signInMemo):
 //
-// Unknown at the start (after one retry) is a 503 and the stream is not opened. While streams are open there is
-// ONE loop per token, asking every interval times 0.8 to 1.0, and telling all of that token's streams at once; an
-// unknown answer is asked again, and the streams end after giveUpAfter without a clear answer. An answer at the
-// start is never an older one: a person who has just signed out everywhere cannot open.
+//	SessionEnded is final until the token's exp. No later answer undoes it (another replica may not
+//	    have seen the end yet), and a full table does not push it out.
+//	The other ending causes can pass by themselves (a clock that is behind refuses a new token for a
+//	    few seconds). Such an answer is shared for signInShareFor, and a later one replaces it.
+//	"No sign-in known" is shared for signInUnknownFor and is never final. The caller is answered 503
+//	    while the token is younger than signInNewToken, else the other end's own 401. An open stream
+//	    ends when two such answers in a row began at least signInAskAgain apart; one that nobody
+//	    answered in between does not count.
+//	"Blocked" is shared for signInUnknownFor and is never final. It takes the place of an older "counts",
+//	    and ends the token's open streams at once.
+//	"Counts" is shared for signInShareFor, from the START of its question. When nobody answers, an
+//	    ordinary route goes on with it until it is signInGrace old; using it does not renew it.
+//
+// At most signInMaxMemos answers are remembered. In a full table a "counts" gives way; an answer that keeps
+// a token out gets a place beyond that number, up to signInMaxNos in all. An answer without a place is used for
+// the request that asked, and the next one asks again: SessionEnded without a place holds only as long as the other
+// end goes on saying it. An older question that is still running learns of a newer answer that keeps the token out,
+// whether that one had a place or not.
+//
+// An ordinary route that has neither is answered 503. A stream is never opened on an older "counts":
+// unknown at the start (after one retry) is a 503. While streams are open there is ONE loop per token,
+// asking every interval times 0.8 to 1.0, and after an unknown answer every signInAskAgain; the streams
+// end giveUpAfter after the last "counts". An ending answer ends all of the token's streams at once,
+// whichever request brought it.
 //
 // The token goes only to the configured address: no redirect is followed, the environment's proxy
 // is not used, the token is never written to a log line, an error text, a span or a metric, and
-// the key under which answers are shared is a hash of the token that exists in memory only.
+// the key under which answers are shared is a hash of the token
+// (signInKey) that exists in memory only. The token
+// itself is kept only while a request or a stream needs it.
 //
 // Off by default: with no address nothing is asked and nothing changes.
 
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -51,7 +77,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/krateo-platformops/plumbing/http/response"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
 
@@ -62,25 +90,69 @@ const (
 	envSignInCheckTimeout     = "SIGN_IN_CHECK_TIMEOUT"
 	envSignInCheckMaxInFlight = "SIGN_IN_CHECK_MAX_IN_FLIGHT"
 	envSignInEndingCauses     = "SIGN_IN_CHECK_ENDING_CAUSES"
-	envSignInClearHeader      = "SIGN_IN_CHECK_CLEAR_HEADER"
+	// envSignInClearHeader is not a setting any more. With an address set, the start fails while it is there (loadSignInConfig).
+	envSignInClearHeader = "SIGN_IN_CHECK_CLEAR_HEADER"
 
 	// defaultSignInEndingCauses are the causes of a 401 that end a stream: the token no longer counts.
 	defaultSignInEndingCauses = "SessionEnded,TokenExpired,TokenInvalid,KeyNotPublished"
-	// defaultSignInClearHeader is the header (Name:Value) with which the other end says "the token counts".
-	defaultSignInClearHeader = "X-Snowplow-Refreshes-Cause:SubscriptionMissing"
+	// signInCurrentHeader and signInCurrentValue are how the other end says "I have looked, and the token
+	// counts". Fixed: a setting could name a header that is sent without looking.
+	signInCurrentHeader = "X-Snowplow-Sign-In"
+	signInCurrentValue  = "current"
+	// signInFinalCause is the one ending cause that never passes.
+	signInFinalCause = "SessionEnded"
+
+	// signInNoSecretStatus and signInNoSecretCause are how the other end says that it knows no sign-in of
+	// the token's person.
+	signInNoSecretStatus = http.StatusUnauthorized
+	signInNoSecretCause  = "SessionCredentialMissing"
+	// signInBlockedStatus and signInBlockedCause are how it says that the person is blocked.
+	signInBlockedStatus = http.StatusServiceUnavailable
+	signInBlockedCause  = "SignInBlocked"
 	// signInMaxCauses bounds the distinct unexpected causes that have a log throttle of their own.
 	signInMaxCauses = 16
 
 	defaultSignInCheckInterval    = 30 * time.Second
-	defaultSignInCheckGiveUpAfter = 5 * time.Minute
+	defaultSignInCheckGiveUpAfter = time.Minute
 	defaultSignInCheckTimeout     = 2 * time.Second
 	defaultSignInCheckMaxInFlight = 8
+
+	// signInShareFor is how long an ordinary route uses an answer again, from the start of its question.
+	signInShareFor = 5 * time.Second
+	// signInGrace is how old a "counts" may be, from the start of its question, for an ordinary route
+	// while nobody answers.
+	signInGrace = 30 * time.Second
+	// signInOrdinaryWait is the longest an ordinary route waits for an answer, the retry included.
+	signInOrdinaryWait = time.Second
+	// signInUnknownFor is how long ordinary routes do not ask again about a token nobody answered for.
+	signInUnknownFor = 2 * time.Second
+	// signInAskAgain is the longest wait of a token's loop after an unknown answer.
+	signInAskAgain = 5 * time.Second
+	// signInNewToken is the age (by iat) below which a token's sign-in may not have been seen yet.
+	signInNewToken = 30 * time.Second
+	// signInOrdinaryInFlight bounds the questions ordinary routes have out at once. Streams have places of
+	// their own (SIGN_IN_CHECK_MAX_IN_FLIGHT), so neither keeps the other waiting.
+	signInOrdinaryInFlight = 32
+	// signInMaxMemos bounds the remembered answers. An answer that keeps a token out is kept beyond it.
+	signInMaxMemos = 10000
+	// signInMaxNos is the hard limit of the table, the answers that keep a token out included. One takes at
+	// most about 0.85 KB: the memo 208 bytes, a body of up to signInKeepBody, challenge and cause 48, and up to
+	// 100 for its place in the map. So a full table is at most about 17 MB (about 11 MB with bodies of 250 bytes),
+	// and up to twice that between two collections.
+	signInMaxNos = 20000
+	// signInLookAgain is how long a full table is not looked through again when nothing could give way.
+	signInLookAgain = time.Second
+	// signInSweepEvery is how often the answers nobody can use any more are dropped.
+	signInSweepEvery = time.Minute
 
 	// signInUserAgent is the fixed User-Agent of every question.
 	signInUserAgent = "sse-proxy"
 
 	// signInMaxBody is how much of an answer is read. A Status body is a few hundred bytes.
 	signInMaxBody = 4096
+	// signInKeepBody is the longest body that is remembered, so the table's number of answers is also a limit
+	// in bytes. A longer one goes to the request that asked, and a short one takes its place in the table.
+	signInKeepBody = 512
 )
 
 // signInChallengeRe is what a relayed challenge must look like to be passed on.
@@ -89,12 +161,15 @@ var signInChallengeRe = regexp.MustCompile(`^Bearer( error="[a-z_]{1,32}")?$`)
 type signInKind int
 
 const (
-	signInClear signInKind = iota
+	signInUnknown signInKind = iota // the zero value: an answer nobody filled in lets nobody in
+	signInClear
 	signInRefused
-	signInUnknown
+	signInNoSecret // no sign-in of the person is known
+	signInBlocked  // the person is blocked
 )
 
-// signInAnswer is one answer. body and challenge are set when kind is signInRefused.
+// signInAnswer is one answer. body is set when kind is signInRefused, signInNoSecret or signInBlocked,
+// challenge when it is signInRefused or signInNoSecret.
 type signInAnswer struct {
 	kind      signInKind
 	body      []byte
@@ -104,7 +179,30 @@ type signInAnswer struct {
 	// unexpected is set on an unknown answer that came from a 401 whose cause is not an ending one: the
 	// cause with everything but [A-Za-z0-9] removed, cut to 64 characters; signInNoCause when it had none.
 	unexpected string
+	// why is, on an unknown answer, one of a few fixed words for the log.
+	why string
+	// stale is set when an ordinary route goes on with an older "counts" because nobody answered.
+	stale bool
 }
+
+// toKeep is the answer as it is remembered: a body longer than signInKeepBody becomes a short one with the same
+// status and cause. Everything else about the answer stays.
+func (a signInAnswer) toKeep() signInAnswer {
+	if len(a.body) <= signInKeepBody {
+		return a
+	}
+	code, reason, message := http.StatusUnauthorized, "Unauthorized", "the sign-in check refused the token"
+	if a.kind == signInBlocked {
+		code, reason, message = http.StatusServiceUnavailable, "ServiceUnavailable", "the person is blocked"
+	}
+	// the cause is one of the named ones: letters and digits only, at most 64
+	a.body = []byte(fmt.Sprintf(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":%q,"reason":%q,"code":%d,"details":{"causes":[{"reason":%q}]}}`+"\n",
+		message, reason, code, a.cause))
+	return a
+}
+
+// final reports whether the answer can never change for this token.
+func (a signInAnswer) final() bool { return a.kind == signInRefused && a.cause == signInFinalCause }
 
 // signInNoCause stands for "a 401 without a cause" in answer.unexpected.
 const signInNoCause = "-"
@@ -137,22 +235,36 @@ type signInChecker struct {
 	giveUpAfter time.Duration
 	timeout     time.Duration
 	client      *http.Client
-	sem         chan struct{}
+	sem         chan struct{} // places for the questions of streams
+	semOrdinary chan struct{} // places for the questions of ordinary routes
 	now         func() time.Time
 	ending      map[string]bool // the causes of a 401 that end a stream
-	clearHeader string          // canonical header name; "" = none
-	clearValue  string
+	noAnswerLog *logThrottle    // the requests refused because nobody answered
+	noSecretLog *logThrottle    // the requests refused because no sign-in of the person is known
+
+	refusedLog map[string]*logThrottle // the refused requests, one throttle per cause; never changed after the start
 
 	causeMu  sync.Mutex
 	causeLog map[string]*logThrottle // one throttle per unexpected cause, at most signInMaxCauses
 
-	mu      sync.Mutex // guards entries and every entry's refs, subs and stop
-	entries map[[sha256.Size]byte]*signInEntry
+	mu        sync.Mutex // guards entries, every entry's refs, subs, stop and lastClear, and memos
+	entries   map[[sha256.Size]byte]*signInEntry
+	memos     map[[sha256.Size]byte]*signInMemo
+	maxMemos  int
+	maxNos    int
+	noneUntil [2]time.Time // until when no memo of rank 0 or 1 is looked for
+	running   map[[sha256.Size]byte]map[*signInQuestion]struct{}
+	notStored metric.Int64Counter
+	fullLog   *logThrottle
+	lastSweep time.Time
 
 	refusals  metric.Int64Counter
 	ended     metric.Int64Counter
 	unknowns  metric.Int64Counter
 	questions metric.Int64Counter
+	noAnswers metric.Int64Counter
+	stales    metric.Int64Counter
+	noSecrets metric.Int64Counter
 }
 
 type signInConfig struct {
@@ -162,16 +274,19 @@ type signInConfig struct {
 	timeout      time.Duration
 	maxInFlight  int
 	endingCauses []string
-	clearHeader  string // Name:Value
 }
 
-// parseSignInCauses reads a comma list of causes: [A-Za-z0-9]{1,64} each. The error never repeats the value.
+// parseSignInCauses reads a comma list of causes: [A-Za-z0-9]{1,64} each. The error never repeats
+// a value it does not know.
 func parseSignInCauses(raw string) ([]string, error) {
 	var out []string
 	for _, p := range strings.Split(raw, ",") {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
+		}
+		if p == signInNoSecretCause || p == causeTokenAudienceMismatch {
+			return nil, fmt.Errorf("%s must not name %s or %s: each has a meaning of its own", envSignInEndingCauses, signInNoSecretCause, causeTokenAudienceMismatch)
 		}
 		if len(p) > 64 || sanitizeSignInCause(p) != p {
 			return nil, fmt.Errorf("%s must be a comma list of names made of letters and digits (at most 64 characters each)", envSignInEndingCauses)
@@ -184,19 +299,6 @@ func parseSignInCauses(raw string) ([]string, error) {
 	return out, nil
 }
 
-// splitSignInClearHeader reads Name:Value. The error never repeats the value.
-func splitSignInClearHeader(raw string) (name, value string, err error) {
-	i := strings.Index(raw, ":")
-	if i <= 0 {
-		return "", "", fmt.Errorf("%s must be Name:Value", envSignInClearHeader)
-	}
-	name, value = strings.TrimSpace(raw[:i]), strings.TrimSpace(raw[i+1:])
-	if name == "" || value == "" || strings.ContainsAny(name, " \t\r\n") || strings.ContainsAny(value, "\r\n") {
-		return "", "", fmt.Errorf("%s must be Name:Value", envSignInClearHeader)
-	}
-	return http.CanonicalHeaderKey(name), value, nil
-}
-
 // loadSignInConfig reads the environment. An empty address is "off" (ok false). An address that is
 // not an http(s) URL with a host and nothing else is an error: a misconfigured check must not
 // start half-working, and the token must not be sent to something that is not an address.
@@ -207,6 +309,9 @@ func loadSignInConfig() (signInConfig, bool, error) {
 	}
 	if err := validateSignInURL(raw); err != nil {
 		return signInConfig{}, false, err
+	}
+	if strings.TrimSpace(getEnv(envSignInClearHeader, "")) != "" {
+		return signInConfig{}, false, fmt.Errorf("%s is no longer a setting: only the header %s: %s says that a token counts; remove it", envSignInClearHeader, signInCurrentHeader, signInCurrentValue)
 	}
 	c := signInConfig{
 		url:         raw,
@@ -229,10 +334,6 @@ func loadSignInConfig() (signInConfig, bool, error) {
 		return signInConfig{}, false, err
 	}
 	c.endingCauses = causes
-	c.clearHeader = strings.TrimSpace(getEnv(envSignInClearHeader, defaultSignInClearHeader))
-	if _, _, err := splitSignInClearHeader(c.clearHeader); err != nil {
-		return signInConfig{}, false, err
-	}
 	return c, true, nil
 }
 
@@ -275,22 +376,19 @@ func newSignInChecker(c signInConfig, client *http.Client) (*signInChecker, erro
 	if len(c.endingCauses) == 0 {
 		c.endingCauses, _ = parseSignInCauses(defaultSignInEndingCauses)
 	}
-	if c.clearHeader == "" {
-		c.clearHeader = defaultSignInClearHeader
-	}
-	hn, hv, err := splitSignInClearHeader(c.clearHeader)
-	if err != nil {
-		return nil, err
-	}
 	ending := map[string]bool{}
 	for _, cause := range c.endingCauses {
 		ending[cause] = true
+	}
+	refusedLog := map[string]*logThrottle{signInBlockedCause: newLogThrottle(time.Minute)}
+	for cause := range ending {
+		refusedLog[cause] = newLogThrottle(time.Minute)
 	}
 	meter := otel.GetMeterProvider().Meter(meterName)
 	mk := func(name, desc string) (metric.Int64Counter, error) {
 		return meter.Int64Counter(name, metric.WithDescription(desc))
 	}
-	refusals, err := mk("sse_proxy_sign_in_refusals_total", "Streams refused at the start because the sign-in check said the token no longer counts.")
+	refusals, err := mk("sse_proxy_sign_in_refusals_total", "Requests refused because the sign-in check said the token no longer counts, by route.")
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +404,22 @@ func newSignInChecker(c signInConfig, client *http.Client) (*signInChecker, erro
 	if err != nil {
 		return nil, err
 	}
+	noAnswers, err := mk("sse_proxy_sign_in_unavailable_total", "Requests refused because the sign-in check gave no clear answer, by route.")
+	if err != nil {
+		return nil, err
+	}
+	stales, err := mk("sse_proxy_sign_in_stale_total", "Requests served on an older answer because the sign-in check gave no clear one, by route.")
+	if err != nil {
+		return nil, err
+	}
+	noSecrets, err := mk("sse_proxy_sign_in_not_found_total", "Requests refused because the sign-in check knows no sign-in of the token's person, by route and status.")
+	if err != nil {
+		return nil, err
+	}
+	notStored, err := mk("sse_proxy_sign_in_not_stored_total", "Answers of the sign-in check that found no place in the full table.")
+	if err != nil {
+		return nil, err
+	}
 	return &signInChecker{
 		url:         c.url,
 		interval:    c.interval,
@@ -313,16 +427,27 @@ func newSignInChecker(c signInConfig, client *http.Client) (*signInChecker, erro
 		timeout:     c.timeout,
 		client:      client,
 		sem:         make(chan struct{}, c.maxInFlight),
+		semOrdinary: make(chan struct{}, signInOrdinaryInFlight),
+		noAnswerLog: newLogThrottle(time.Minute),
+		noSecretLog: newLogThrottle(time.Minute),
+		refusedLog:  refusedLog,
+		memos:       map[[sha256.Size]byte]*signInMemo{},
+		maxMemos:    signInMaxMemos,
+		maxNos:      signInMaxNos,
+		running:     map[[sha256.Size]byte]map[*signInQuestion]struct{}{},
+		notStored:   notStored,
+		fullLog:     newLogThrottle(time.Minute),
 		now:         time.Now,
 		ending:      ending,
-		clearHeader: hn,
-		clearValue:  hv,
 		causeLog:    map[string]*logThrottle{},
 		entries:     map[[sha256.Size]byte]*signInEntry{},
 		refusals:    refusals,
 		ended:       ended,
 		unknowns:    unknowns,
 		questions:   questions,
+		noAnswers:   noAnswers,
+		stales:      stales,
+		noSecrets:   noSecrets,
 	}, nil
 }
 
@@ -340,13 +465,17 @@ type signInQuestion struct {
 	started time.Time
 	done    chan struct{}
 	ans     signInAnswer // valid after done is closed
+	// newerNo is the answer to a later question that keeps the token out, when it came first; guarded by
+	// signInChecker.mu.
+	newerNo *signInAnswer
 }
 
 // signInEntry is everything about one token: the question in flight, and, while it has streams, the
 // one loop that asks about it. There is ONE clock per token, not one per stream.
 type signInEntry struct {
 	key   [sha256.Size]byte
-	token string // kept only while the entry exists; never logged
+	token string    // kept only while the entry exists; never logged
+	exp   time.Time // the token's exp: how long an answer about it can matter
 
 	qmu      sync.Mutex
 	inflight *signInQuestion
@@ -355,18 +484,312 @@ type signInEntry struct {
 	refs      int // requests that hold the entry (a stream holds one for its whole life)
 	subs      map[*signInSub]struct{}
 	stop      context.CancelFunc // ends the loop; non-nil while the loop runs
-	lastClear time.Time          // the time of the last clear ANSWER (not of its reuse)
-	endedBy   string             // set by the first ending answer; final while the entry exists
+	lastClear time.Time          // the start of the question that brought the last "counts"
+	end       string             // the comment line for a stream that opens now; empty = none
+	noSecret  time.Time          // the start of the first "no sign-in known" since then; zero = none
+}
+
+// signInKey is the key of a token: a hash of its signed part and its decoded signature. One signature can be
+// written in several ways that are all valid (the last character holds bits nobody reads); they give one key.
+func signInKey(token string) [sha256.Size]byte {
+	if i := strings.LastIndexByte(token, '.'); i >= 0 {
+		if sig, err := base64.RawURLEncoding.DecodeString(token[i+1:]); err == nil {
+			return sha256.Sum256(append([]byte(token[:i+1]), sig...))
+		}
+	}
+	return sha256.Sum256([]byte(token))
+}
+
+// signInMemo is what is remembered about one token: its last answer that is not unknown. It holds no token.
+type signInMemo struct {
+	ans       signInAnswer
+	asked     time.Time // the start of the question that brought ans; zero = none yet
+	unknownAt time.Time // when an ordinary route last waited in vain; zero after an answer
+	exp       time.Time // of the token
+}
+
+// no reports whether the memo holds an answer that keeps the token out.
+func (m *signInMemo) no() bool {
+	return signInRank(m.ans) > 0
+}
+
+// usable reports whether the memo is still needed at now: a "counts" for signInGrace, an answer that keeps the
+// token out for signInShareFor, as long as anybody may use it again. A question that began before such an answer
+// learns of it from record, not from here.
+func (m *signInMemo) usable(now time.Time) bool {
+	if now.After(m.exp.Add(tokenLeewayForSignIn)) {
+		return false
+	}
+	keep := signInGrace
+	if m.no() {
+		keep = signInShareFor
+	}
+	return m.ans.final() || now.Sub(m.asked) <= keep || now.Sub(m.unknownAt) <= signInUnknownFor
+}
+
+// tokenLeewayForSignIn is how long after its exp a token is still accepted (jwtutil's leeway), with room.
+const tokenLeewayForSignIn = 10 * time.Second
+
+// sweep drops the memos nobody can use any more. c.mu is held.
+func (c *signInChecker) sweep(now time.Time) {
+	c.lastSweep = now
+	for k, m := range c.memos {
+		if !m.usable(now) {
+			delete(c.memos, k)
+		}
+	}
+}
+
+// signInRank orders the answers by who gives way in a full table: a "counts" (or a token nobody answered
+// for) first, then an answer that keeps a token out and can pass, never a final one.
+func signInRank(a signInAnswer) int {
+	switch {
+	case a.final():
+		return 2
+	case a.kind == signInRefused || a.kind == signInNoSecret || a.kind == signInBlocked:
+		return 1
+	}
+	return 0
+}
+
+// oldest finds the memo of the given rank that was used last the longest ago. When there is none, the table
+// is not looked through again for signInLookAgain. c.mu is held.
+func (c *signInChecker) oldest(rank int, now time.Time) (key [sha256.Size]byte, found bool) {
+	if now.Before(c.noneUntil[rank]) {
+		return key, false
+	}
+	var at time.Time
+	for k, m := range c.memos {
+		if signInRank(m.ans) != rank {
+			continue
+		}
+		last := m.asked
+		if m.unknownAt.After(last) {
+			last = m.unknownAt
+		}
+		if !found || last.Before(at) {
+			key, at, found = k, last, true
+		}
+	}
+	if !found {
+		c.noneUntil[rank] = now.Add(signInLookAgain)
+	}
+	return key, found
+}
+
+// memo returns the memo of key, or a new one with a place in the table for an answer of the given rank.
+// From maxMemos on, the oldest "counts" gives way; when there is none, an answer that keeps a token out gets
+// a place all the same, up to maxNos. There only a final answer still gets one, that of an answer that can
+// pass. nil = no place. c.mu is held.
+func (c *signInChecker) memo(key [sha256.Size]byte, exp time.Time, rank int) *signInMemo {
+	if m := c.memos[key]; m != nil {
+		return m
+	}
+	now := c.now()
+	if every := now.Sub(c.lastSweep); every >= signInSweepEvery || len(c.memos) >= c.maxMemos && every >= signInLookAgain {
+		c.sweep(now)
+	}
+	if len(c.memos) >= c.maxMemos {
+		if old, ok := c.oldest(0, now); ok {
+			delete(c.memos, old)
+		} else if rank == 0 {
+			return nil
+		} else if len(c.memos) >= c.maxNos {
+			old, ok := [sha256.Size]byte{}, false
+			if rank == 2 {
+				old, ok = c.oldest(1, now)
+			}
+			if !ok {
+				return nil
+			}
+			delete(c.memos, old)
+		}
+	}
+	m := &signInMemo{exp: exp}
+	c.memos[key] = m
+	return m
+}
+
+// begin starts a question about the token of key.
+func (c *signInChecker) begin(key [sha256.Size]byte) *signInQuestion {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q := &signInQuestion{started: c.now(), done: make(chan struct{})}
+	if c.running[key] == nil {
+		c.running[key] = map[*signInQuestion]struct{}{}
+	}
+	c.running[key][q] = struct{}{}
+	return q
+}
+
+// record remembers the answer to q, a question about e's token, and returns the answer that holds now: a
+// final one whatever came later, else the one whose question began last. An answer that keeps the token out
+// is also left with the older questions about it that are still running, so none of them can bring back a
+// "counts" or put another answer that can pass in its place, whether there was a place for it in the table or
+// not. An ending answer ends the token's streams at once. An unknown answer changes nothing.
+func (c *signInChecker) record(e *signInEntry, q *signInQuestion, a signInAnswer) signInAnswer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if delete(c.running[e.key], q); len(c.running[e.key]) == 0 {
+		delete(c.running, e.key)
+	}
+	m := c.memos[e.key]
+	if m != nil && m.ans.final() {
+		return m.ans
+	}
+	if a.kind == signInUnknown {
+		return a
+	}
+	if m != nil && !a.final() && m.asked.After(q.started) {
+		return m.ans
+	}
+	if !a.final() && q.newerNo != nil {
+		return *q.newerNo
+	}
+	if a.kind != signInClear {
+		for older := range c.running[e.key] {
+			if !older.started.After(q.started) {
+				no := a
+				older.newerNo = &no
+			}
+		}
+	}
+	if m = c.memo(e.key, e.exp, signInRank(a)); m != nil {
+		m.ans, m.asked, m.unknownAt = a.toKeep(), q.started, time.Time{}
+	} else {
+		c.notStored.Add(context.Background(), 1)
+		if ok, suppressed := c.fullLog.allow(c.now()); ok {
+			slogWarnCtx(context.Background(), "sse", "sign-in check: no place to remember an answer; the address is asked each time",
+				slog.Int("remembered", len(c.memos)), slog.Int64("suppressed_since_last_log", suppressed))
+		}
+	}
+	if cur := c.entries[e.key]; cur != nil { // the entry in the table may be a later one than e
+		e = cur
+	}
+	e.end = ""
+	switch a.kind {
+	case signInClear:
+		if q.started.After(e.lastClear) {
+			e.lastClear, e.noSecret = q.started, time.Time{}
+		}
+	case signInNoSecret:
+		if e.noSecret.IsZero() {
+			e.noSecret = q.started
+		} else if q.started.Sub(e.noSecret) >= signInAskAgain {
+			if n := c.tell(e, "no sign-in found"); n > 0 {
+				slogInfo("sse", "streams ended: the sign-in check knows no sign-in of the token's person", slog.Int("streams", n))
+			}
+		}
+	case signInBlocked:
+		e.end = "sign-in blocked"
+		if n := c.tell(e, e.end); n > 0 {
+			slogInfo("sse", "streams ended: the sign-in check says that the token's person is blocked", slog.Int("streams", n))
+		}
+	case signInRefused:
+		e.end = "sign-in ended"
+		if n := c.tell(e, e.end); n > 0 {
+			slogInfo("sse", "streams ended: the sign-in check refused the token", slog.String("cause", truncate(a.cause, 64)), slog.Int("streams", n))
+		}
+	}
+	return a
+}
+
+// tell ends every stream of e that was not told yet, and returns how many. c.mu is held.
+func (c *signInChecker) tell(e *signInEntry, reason string) int {
+	n := 0
+	for sub := range e.subs {
+		if sub.told {
+			continue
+		}
+		sub.told = true
+		sub.ch <- reason
+		n++
+	}
+	if n > 0 {
+		c.ended.Add(context.Background(), int64(n))
+	}
+	return n
+}
+
+// remembered is the answer an ordinary route can use without asking: a final one, one of the last
+// signInShareFor (signInUnknownFor when no sign-in is known or the person is blocked), or, for
+// signInUnknownFor after somebody waited in vain, what holds without an answer.
+func (c *signInChecker) remembered(key [sha256.Size]byte) (signInAnswer, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.memos[key]
+	if m == nil {
+		return signInAnswer{}, false
+	}
+	now := c.now()
+	switch {
+	case m.ans.final():
+		return m.ans, true
+	case (m.ans.kind == signInNoSecret || m.ans.kind == signInBlocked) && now.Sub(m.asked) <= signInUnknownFor:
+		return m.ans, true
+	case (m.ans.kind == signInClear || m.ans.kind == signInRefused) && now.Sub(m.asked) <= signInShareFor:
+		return m.ans, true
+	case !m.unknownAt.IsZero() && now.Sub(m.unknownAt) <= signInUnknownFor:
+		return withoutAnswer(m, now, signInAnswer{kind: signInUnknown, at: now, why: "asked_just_now"}), true
+	}
+	return signInAnswer{}, false
+}
+
+// withoutAnswer is what an ordinary route does when nobody answers: a "counts" that is at most
+// signInGrace old goes on, anything else stays unknown.
+func withoutAnswer(m *signInMemo, now time.Time, unknown signInAnswer) signInAnswer {
+	if m != nil && m.ans.kind == signInClear && now.Sub(m.asked) <= signInGrace {
+		a := m.ans
+		a.stale = true
+		return a
+	}
+	return unknown
+}
+
+// checkShared is the question of an ordinary route: a remembered answer when it is young enough, else a
+// question, shared by everybody who needs one, with one retry, all within signInOrdinaryWait.
+func (c *signInChecker) checkShared(ctx context.Context, token string, exp time.Time) signInAnswer {
+	key := signInKey(token)
+	if a, ok := c.remembered(key); ok {
+		return a
+	}
+	e := c.acquire(token, exp)
+	defer c.release(e)
+	wctx, cancel := context.WithTimeout(ctx, signInOrdinaryWait)
+	defer cancel()
+	a := c.fresh(wctx, e, c.now().Add(-signInShareFor), c.semOrdinary)
+	if a.kind == signInUnknown {
+		select {
+		case <-time.After(signInOrdinaryWait / 10):
+			a = c.fresh(wctx, e, a.at, c.semOrdinary)
+		case <-wctx.Done():
+		}
+	}
+	if a.kind != signInUnknown || ctx.Err() != nil { // ctx: the caller left, which says nothing about the other end
+		return a
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	m := c.memo(key, exp, 0)
+	if m == nil {
+		return a
+	}
+	if m.ans.final() {
+		return m.ans
+	}
+	m.unknownAt = now
+	return withoutAnswer(m, now, a)
 }
 
 // acquire returns the entry of token and counts a holder. release must follow.
-func (c *signInChecker) acquire(token string) *signInEntry {
-	key := sha256.Sum256([]byte(token))
+func (c *signInChecker) acquire(token string, exp time.Time) *signInEntry {
+	key := signInKey(token)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.entries[key]
 	if e == nil {
-		e = &signInEntry{key: key, token: token, subs: map[*signInSub]struct{}{}}
+		e = &signInEntry{key: key, token: token, exp: exp, subs: map[*signInSub]struct{}{}}
 		c.entries[key] = e
 	}
 	e.refs++
@@ -390,8 +813,9 @@ func (c *signInChecker) release(e *signInEntry) {
 // began late enough, else a new one. A question that began before `since` is waited for and not used,
 // so nobody is let in by an answer older than their own request. The question runs on a context of its
 // own (the limit of one question), never on a caller's: a caller that leaves does not turn the answer
-// into "unknown" for the others. A caller waits only as long as its own ctx allows.
-func (c *signInChecker) fresh(ctx context.Context, e *signInEntry, since time.Time) signInAnswer {
+// into "unknown" for the others. A caller waits only as long as its own ctx allows. sem is where the
+// question takes its place. The answer is the one that holds (record), not always the one that came.
+func (c *signInChecker) fresh(ctx context.Context, e *signInEntry, since time.Time, sem chan struct{}) signInAnswer {
 	for {
 		e.qmu.Lock()
 		q := e.inflight
@@ -405,15 +829,15 @@ func (c *signInChecker) fresh(ctx context.Context, e *signInEntry, since time.Ti
 			case <-q.done:
 				continue
 			case <-ctx.Done():
-				return signInAnswer{kind: signInUnknown, at: c.now()}
+				return signInAnswer{kind: signInUnknown, at: c.now(), why: "timeout"}
 			}
 		}
-		q = &signInQuestion{started: c.now(), done: make(chan struct{})}
+		q = c.begin(e.key)
 		e.inflight = q
 		e.qmu.Unlock()
 		go func() {
 			qctx := context.WithoutCancel(ctx)
-			q.ans = c.ask(qctx, e.token)
+			q.ans = c.record(e, q, c.ask(qctx, e.token, sem))
 			e.qmu.Lock()
 			e.inflight = nil
 			e.qmu.Unlock()
@@ -428,37 +852,36 @@ func (c *signInChecker) wait(ctx context.Context, q *signInQuestion) signInAnswe
 	case <-q.done:
 		return q.ans
 	case <-ctx.Done():
-		return signInAnswer{kind: signInUnknown, at: c.now()}
+		return signInAnswer{kind: signInUnknown, at: c.now(), why: "timeout"}
 	}
 }
 
 // checkAtOpen is the question asked when a request arrives: always a fresh one (or one that started
-// after the request arrived), never an older "clear". If the first gets no clear answer, ONE retry
-// follows after a short pause, the whole inside one question's limit; what is still unknown is a 503
-// at once. The entry is returned held; the caller releases it when the request is over (a refused or
+// after the request arrived), never an older "clear". Only a final refusal is answered without asking.
+// If the first gets no clear answer, ONE retry follows after a short pause, the whole inside one
+// question's limit; what is still unknown is a 503 at once.
+// The entry is returned held; the caller releases it when the request is over (a refused or
 // unknown request releases it at once).
-func (c *signInChecker) checkAtOpen(ctx context.Context, token string) (signInAnswer, *signInEntry) {
+func (c *signInChecker) checkAtOpen(ctx context.Context, token string, exp time.Time) (signInAnswer, *signInEntry) {
 	arrived := c.now()
-	e := c.acquire(token)
+	if a, ok := c.remembered(signInKey(token)); ok && a.final() {
+		return a, nil
+	}
+	e := c.acquire(token, exp)
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	a := c.fresh(ctx, e, arrived)
+	a := c.fresh(ctx, e, arrived, c.sem)
 	if a.kind == signInUnknown {
 		pause := c.timeout / 10
 		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > pause {
 			select {
 			case <-time.After(pause):
-				a = c.fresh(ctx, e, c.now())
+				a = c.fresh(ctx, e, c.now(), c.sem)
 			case <-ctx.Done():
 			}
 		}
 	}
 	if a.kind == signInClear {
-		c.mu.Lock()
-		if a.at.After(e.lastClear) {
-			e.lastClear = a.at
-		}
-		c.mu.Unlock()
 		return a, e
 	}
 	c.release(e)
@@ -468,7 +891,8 @@ func (c *signInChecker) checkAtOpen(ctx context.Context, token string) (signInAn
 // signInSub is one open stream's end of the check. ch gets the fixed comment text, once, when the
 // stream must end.
 type signInSub struct {
-	ch chan string
+	ch   chan string // room for one text
+	told bool        // guarded by signInChecker.mu
 }
 
 // subscribe registers a stream on the token's entry and starts the token's loop if it is not running.
@@ -477,10 +901,20 @@ func (c *signInChecker) subscribe(e *signInEntry) *signInSub {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e.subs[sub] = struct{}{}
-	if e.endedBy != "" { // the token's end was already seen: a stream that arrives now is told at once
-		sub.ch <- e.endedBy
-		c.ended.Add(context.Background(), 1)
+	// An ending answer that came after this stream's own "counts" ends it at once.
+	if e.end != "" {
+		c.tell(e, e.end)
 		return sub
+	}
+	if m := c.memos[e.key]; m != nil {
+		switch m.ans.kind {
+		case signInRefused:
+			c.tell(e, "sign-in ended")
+			return sub
+		case signInBlocked:
+			c.tell(e, "sign-in blocked")
+			return sub
+		}
 	}
 	if e.stop == nil {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -500,8 +934,9 @@ func (c *signInChecker) unsubscribe(e *signInEntry, sub *signInSub) {
 	}
 }
 
-// loop asks about the token while it has streams, and tells all of them at once. It ends when its
-// context is cancelled (the last stream left) and after it has told the streams to end.
+// loop asks about the token while it has streams. An ending answer ends them all at once (record); the
+// loop ends them itself when there has been no "counts" for giveUpAfter. It stops when its context is
+// cancelled (the last stream left).
 func (c *signInChecker) loop(ctx context.Context, e *signInEntry) {
 	timer := time.NewTimer(c.nextDelay())
 	defer timer.Stop()
@@ -511,45 +946,27 @@ func (c *signInChecker) loop(ctx context.Context, e *signInEntry) {
 			return
 		case <-timer.C:
 		}
-		a := c.fresh(ctx, e, c.now())
+		a := c.fresh(ctx, e, c.now(), c.sem)
 		if ctx.Err() != nil {
 			return
 		}
-		reason := ""
-		c.mu.Lock()
-		switch a.kind {
-		case signInClear:
-			if a.at.After(e.lastClear) {
-				e.lastClear = a.at
-			}
-		case signInRefused:
-			reason = "sign-in ended"
-			e.endedBy = reason // final: a later "clear" from another replica cannot keep these streams
-		default:
+		next := c.nextDelay()
+		if a.kind == signInNoSecret {
+			next = signInAskAgain
+		}
+		if a.kind == signInUnknown {
+			next = min(next, signInAskAgain)
+			n := 0
+			c.mu.Lock()
 			if c.now().Sub(e.lastClear) >= c.giveUpAfter {
-				reason = "sign-in check unavailable"
+				n = c.tell(e, "sign-in check unavailable")
 			}
-		}
-		n := 0
-		if reason != "" {
-			for sub := range e.subs {
-				select {
-				case sub.ch <- reason:
-				default:
-				}
-				n++
-			}
-		}
-		c.mu.Unlock()
-		if reason != "" {
-			c.ended.Add(ctx, int64(n))
-			if a.kind == signInRefused {
-				slogInfo("sse", "streams ended: the sign-in check refused the token", slog.String("cause", truncate(a.cause, 64)), slog.Int("streams", n))
-			} else {
+			c.mu.Unlock()
+			if n > 0 {
 				slogWarnCtx(ctx, "sse", "streams ended: the sign-in check gave no clear answer for too long", slog.Int("streams", n))
 			}
 		}
-		timer.Reset(c.nextDelay())
+		timer.Reset(next)
 	}
 }
 
@@ -576,24 +993,25 @@ func (w *signInWatch) subscribe() (*signInSub, func()) {
 	return sub, func() { w.checker.unsubscribe(w.entry, sub) }
 }
 
-// ask sends one question. It takes one of the in-flight places, waiting for it no longer than the
+// ask sends one question. It takes one of the places in sem, waiting for it no longer than the
 // question's own limit.
-func (c *signInChecker) ask(ctx context.Context, token string) signInAnswer {
+func (c *signInChecker) ask(ctx context.Context, token string, sem chan struct{}) signInAnswer {
 	qctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	unknown := signInAnswer{kind: signInUnknown, at: c.now()}
-	select {
-	case c.sem <- struct{}{}:
-		defer func() { <-c.sem }()
-	case <-qctx.Done():
+	unknown := func(why string) signInAnswer {
 		c.unknowns.Add(ctx, 1)
-		return unknown
+		return signInAnswer{kind: signInUnknown, at: c.now(), why: why}
+	}
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-qctx.Done():
+		return unknown("no_place")
 	}
 	c.questions.Add(ctx, 1)
 	req, err := http.NewRequestWithContext(qctx, http.MethodGet, c.url, nil)
 	if err != nil {
-		c.unknowns.Add(ctx, 1)
-		return unknown
+		return unknown("no_request")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", signInUserAgent)
@@ -601,20 +1019,17 @@ func (c *signInChecker) ask(ctx context.Context, token string) signInAnswer {
 	resp, err := c.client.Do(req)
 	if err != nil {
 		// err's text can repeat the address; it is not logged, and it never holds the token.
-		c.unknowns.Add(ctx, 1)
-		return unknown
+		return unknown("no_answer")
 	}
 	defer resp.Body.Close()
 	if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		// live updates or the cache are off at the other end: nothing was checked, and the body
 		// never ends. Nothing is read; the deferred Close ends the connection.
-		c.unknowns.Add(ctx, 1)
-		return unknown
+		return unknown("event_stream")
 	}
 	body, rerr := io.ReadAll(io.LimitReader(resp.Body, signInMaxBody+1))
 	if rerr != nil || len(body) > signInMaxBody {
-		c.unknowns.Add(ctx, 1)
-		return unknown
+		return unknown("body")
 	}
 	a := signInClassify(c, resp.StatusCode, resp.Header, body)
 	a.at = c.now()
@@ -663,47 +1078,127 @@ var signInClassify = classifySignInAnswer
 
 // classifySignInAnswer maps the documented answers. Anything it does not recognise is unknown.
 func classifySignInAnswer(c *signInChecker, status int, h http.Header, body []byte) signInAnswer {
+	var st struct {
+		Details struct {
+			Causes []struct {
+				Reason string `json:"reason"`
+			} `json:"causes"`
+		} `json:"details"`
+	}
+	readable := json.Unmarshal(body, &st) == nil
+	if readable && len(st.Details.Causes) == 1 {
+		switch only := st.Details.Causes[0].Reason; {
+		case status == signInNoSecretStatus && only == signInNoSecretCause:
+			return signInAnswer{kind: signInNoSecret, body: append([]byte(nil), body...), challenge: signInChallenge(h), cause: only}
+		case status == signInBlockedStatus && only == signInBlockedCause:
+			return signInAnswer{kind: signInBlocked, cause: only, body: append([]byte(nil), body...)}
+		}
+	}
 	switch status {
 	case http.StatusUnauthorized:
-		var st struct {
-			Details struct {
-				Causes []struct {
-					Reason string `json:"reason"`
-				} `json:"causes"`
-			} `json:"details"`
-		}
-		if json.Unmarshal(body, &st) != nil || len(st.Details.Causes) == 0 {
-			return signInAnswer{kind: signInUnknown, unexpected: signInNoCause}
+		if !readable || len(st.Details.Causes) == 0 {
+			return signInAnswer{kind: signInUnknown, unexpected: signInNoCause, why: "cause"}
 		}
 		cause := st.Details.Causes[0].Reason
 		if cause == "" {
-			return signInAnswer{kind: signInUnknown, unexpected: signInNoCause}
+			return signInAnswer{kind: signInUnknown, unexpected: signInNoCause, why: "cause"}
 		}
-		if len(cause) > 64 || !c.ending[cause] {
-			return signInAnswer{kind: signInUnknown, unexpected: unexpectedSignInCause(cause)}
+		if len(cause) <= 64 && c.ending[cause] {
+			return signInAnswer{kind: signInRefused, body: append([]byte(nil), body...), challenge: signInChallenge(h), cause: cause}
 		}
-		challenge := h.Get("WWW-Authenticate")
-		if !signInChallengeRe.MatchString(challenge) {
-			challenge = `Bearer error="invalid_token"`
-		}
-		return signInAnswer{kind: signInRefused, body: append([]byte(nil), body...), challenge: challenge, cause: cause}
-	case http.StatusBadRequest:
-		if vals := h.Values(c.clearHeader); len(vals) > 0 {
-			// the header decides, whatever the text says
-			if len(vals) == 1 && strings.TrimSpace(vals[0]) == c.clearValue {
-				return signInAnswer{kind: signInClear}
-			}
-			return signInAnswer{kind: signInUnknown}
-		}
-		if strings.Contains(string(body), "missing 'sub' query parameter") {
+		// A token made out to this proxy: the other end refuses it for itself and says what it knows of
+		// the sign-in. The audience is not decided here: validate (auth.go) has accepted it before.
+		if cause == causeTokenAudienceMismatch && len(st.Details.Causes) == 1 && saysSignInCurrent(h) {
 			return signInAnswer{kind: signInClear}
 		}
+		return signInAnswer{kind: signInUnknown, unexpected: unexpectedSignInCause(cause), why: "cause"}
+	case http.StatusBadRequest:
+		if saysSignInCurrent(h) {
+			return signInAnswer{kind: signInClear}
+		}
+		return signInAnswer{kind: signInUnknown, why: "no_header"}
 	}
-	return signInAnswer{kind: signInUnknown}
+	return signInAnswer{kind: signInUnknown, why: "status"}
 }
 
-// writeRefusal passes a refused answer on to the caller: 401, the other end's body byte for byte
-// and its challenge.
+// signInChallenge is the challenge to pass on with a 401: the other end's, or a fixed one when it has none
+// of the known form.
+func signInChallenge(h http.Header) string {
+	if v := h.Get("WWW-Authenticate"); signInChallengeRe.MatchString(v) {
+		return v
+	}
+	return `Bearer error="invalid_token"`
+}
+
+// saysSignInCurrent reports whether the other end says that it has looked and that the token counts.
+func saysSignInCurrent(h http.Header) bool {
+	v := h.Values(signInCurrentHeader)
+	return len(v) == 1 && v[0] == signInCurrentValue
+}
+
+// countRefused counts a request refused with a, by route, and logs it at most once a minute per cause.
+func (c *signInChecker) countRefused(r *http.Request, a signInAnswer) {
+	c.refusals.Add(r.Context(), 1, signInRoute(r))
+	th := c.refusedLog[a.cause]
+	if th == nil {
+		return // cannot be: only a cause of the list, or signInBlockedCause, refuses
+	}
+	if ok, suppressed := th.allow(c.now()); ok {
+		slogInfoCtx(r.Context(), "sse-proxy", "refused: the sign-in check refused the token",
+			slog.String("route", r.Pattern), slog.String("cause", truncate(a.cause, 64)), slog.Int64("suppressed_since_last_log", suppressed))
+	}
+}
+
+// noAnswer writes the 503 for a request nobody could answer for: counted by route, and logged at most
+// once a minute.
+func (c *signInChecker) noAnswer(w http.ResponseWriter, r *http.Request, a signInAnswer) {
+	c.noAnswers.Add(r.Context(), 1, signInRoute(r))
+	if ok, suppressed := c.noAnswerLog.allow(c.now()); ok {
+		slogWarnCtx(r.Context(), "sse-proxy", "refused: the sign-in check gave no clear answer",
+			slog.String("route", r.Pattern), slog.String("why", a.why), slog.Int64("suppressed_since_last_log", suppressed))
+	}
+	w.Header().Set("Retry-After", "5")
+	_ = response.ServiceUnavailable(w, fmt.Errorf("the sign-in check is not answering; try again"))
+}
+
+// writeBlocked passes on that the person is blocked: 503 with Retry-After, and the other end's body byte
+// for byte (toKeep).
+func (a signInAnswer) writeBlocked(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = w.Write(a.body)
+}
+
+// notFound answers a request whose token belongs to a person without a known sign-in: 503 while the token
+// is so new that the other end may not have seen the sign-in yet, else the other end's 401, passed
+// on like every refusal. A token without iat is not new. Counted by route and status, and logged at most
+// once a minute.
+func (c *signInChecker) notFound(w http.ResponseWriter, r *http.Request, a signInAnswer, issued time.Time) {
+	status := http.StatusUnauthorized
+	if !issued.IsZero() && c.now().Sub(issued) < signInNewToken {
+		status = http.StatusServiceUnavailable
+	}
+	c.noSecrets.Add(r.Context(), 1, metric.WithAttributes(attribute.String("route", r.Pattern), attribute.Int("status", status)))
+	if ok, suppressed := c.noSecretLog.allow(c.now()); ok {
+		slogWarnCtx(r.Context(), "sse-proxy", "refused: the sign-in check knows no sign-in of the token's person",
+			slog.String("route", r.Pattern), slog.Int("status", status), slog.Int64("suppressed_since_last_log", suppressed))
+	}
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "5")
+		_ = response.ServiceUnavailable(w, fmt.Errorf("the sign-in is not known yet; try again"))
+		return
+	}
+	a.writeRefusal(w)
+}
+
+// signInRoute is the route's pattern as a metric attribute: a closed set.
+func signInRoute(r *http.Request) metric.MeasurementOption {
+	return metric.WithAttributes(attribute.String("route", r.Pattern))
+}
+
+// writeRefusal passes an answer that is a 401 on to the caller: 401, the other end's body byte for byte
+// (toKeep) and its challenge.
 func (a signInAnswer) writeRefusal(w http.ResponseWriter) {
 	w.Header().Set("WWW-Authenticate", a.challenge)
 	w.Header().Set("Content-Type", "application/json")

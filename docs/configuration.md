@@ -88,9 +88,9 @@ route, at most once a minute with the number held back, and nothing from the tok
 reads through another one can show an empty list: these two explain it. The start line holds the number of names
 (`token_audiences`).
 
-**With the [sign-in check](#sign-in-check-signingo--opt-in-off-by-default) on**, the token of a stream is also shown to
-the checked address. An address that checks audiences refuses a token issued only for sse-proxy, which is no clear answer
-there, so such a stream is not opened (`503`). Sign-in tokens, without `aud`, are not affected.
+**With the [sign-in check](#sign-in-check-signingo--opt-in-off-by-default) on**, a token issued only for sse-proxy is also shown to the checked address. An
+address that refuses it without the header `X-Snowplow-Sign-In` has given no clear answer, and the request is a `503`. Sign-in tokens, without `aud`, are not
+affected.
 
 ## RBAC scoping (`rbac.go`) — opt-in, off by default
 
@@ -112,22 +112,78 @@ The ServiceAccount needs `create subjectaccessreviews.authorization.k8s.io` and
 
 ## Sign-in check (`signin.go`) — opt-in, off by default
 
-The check applies to the notification streams (`/notifications` and `/notifications/`).
-With `SIGN_IN_CHECK_URL` empty nothing is asked and everything is as before. With an address set, the person's own token is shown to that ONE address when a stream opens, and then at an interval while it stays open, so a stream ends soon after the person's sign-ins are ended, not only when the token expires.
+With `SIGN_IN_CHECK_URL` empty nothing is asked. With an address set, the check applies to **every route that takes a token** (`/events`, `/audit`,
+`/notifications`, `/notifications/`, `/openapi.json`; not `/health`): the person's own token is shown to that ONE address, and a token issued before the
+person's sign-out stops working soon after it. A token issued after it counts. There is no setting for some routes only. The start line `sign-in check ON` names
+the routes. The check says that the sign-in stands; the groups come from the token, so a changed group shows with the next token.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `SIGN_IN_CHECK_URL` | empty (off) | absolute http(s) URL, with a host and no user info, query or fragment; a value that is not one stops the start. The question is a `GET` with `Authorization: Bearer <the token>`, `User-Agent: sse-proxy` and no other parameter |
-| `SIGN_IN_CHECK_INTERVAL` | `30s` | how often an open stream asks again (spread by plus or minus a fifth) |
-| `SIGN_IN_CHECK_GIVE_UP_AFTER` | `5m` | an open stream ends after this long without a clear answer |
+| `SIGN_IN_CHECK_INTERVAL` | `30s` | how often an open stream asks again (times a number between 0.8 and 1.0) |
+| `SIGN_IN_CHECK_GIVE_UP_AFTER` | `1m` | an open stream ends when the last answer that the token counts is older than this. It is looked at after a question that got no clear answer, so with a longer `SIGN_IN_CHECK_INTERVAL` the stream goes on until that question |
 | `SIGN_IN_CHECK_TIMEOUT` | `2s` | the limit of one question |
-| `SIGN_IN_CHECK_MAX_IN_FLIGHT` | `8` | questions out at once |
-| `SIGN_IN_CHECK_ENDING_CAUSES` | `SessionEnded,TokenExpired,TokenInvalid,KeyNotPublished` | comma list of the causes of a `401` (`details.causes[0].reason`, letters and digits) that mean the token no longer counts; a `401` with any other cause, or none, is no answer (a warning with the cause is logged, at most once a minute per cause) |
-| `SIGN_IN_CHECK_CLEAR_HEADER` | `X-Snowplow-Refreshes-Cause:SubscriptionMissing` | `Name:Value` of the response header with which the other end says that the token counts; when an answer has this header name, the header decides and the text is not read |
+| `SIGN_IN_CHECK_MAX_IN_FLIGHT` | `8` | questions out at once for streams. The other routes have 32 places of their own |
+| `SIGN_IN_CHECK_ENDING_CAUSES` | `SessionEnded,TokenExpired,TokenInvalid,KeyNotPublished` | comma list of the causes of a `401` (`details.causes[0].reason`, letters and digits) that mean the token no longer counts; a `401` with any other cause, or none, is no answer (a warning with the cause is logged, at most once a minute per cause). `SessionCredentialMissing` and `TokenAudienceMismatch` have a meaning of their own (below): with an address set, the proxy does not start while one of them is in the list |
 
-Answers: a `401` whose JSON body has `details.causes[0].reason` in `SIGN_IN_CHECK_ENDING_CAUSES` means the token no longer counts; the body and the `WWW-Authenticate` challenge are passed on byte for byte, and an open stream ends with a comment line. A `400` with the header of `SIGN_IN_CHECK_CLEAR_HEADER` (value as set) means the token was accepted: it counts; an answer without that header counts when its body says that a query parameter is missing. A `401` with another cause, or with none, and anything else is unknown: a `200` event stream (closed at once), another `4xx`, a `5xx`, a redirect, no answer in time or a body that cannot be read. Unknown at the start (after one retry) is a `503` and the stream is not opened; while a stream is open it is kept and ends after `SIGN_IN_CHECK_GIVE_UP_AFTER` without a clear answer. The first ending answer for a token is final for the streams that hold it.
+`SIGN_IN_CHECK_CLEAR_HEADER` is no longer a setting: with an address set, the proxy does not start while it is there.
 
-The address must be snowplow 1.12.98 or later: older versions give the same `400` without checking whether the sign-in was ended.
+**The answers.**
+
+| Answer of the address | Meaning |
+|---|---|
+| header `X-Snowplow-Sign-In: current`, once and with exactly this value, on a `400`, or on a `401` whose only cause is `TokenAudienceMismatch` | the address has looked, and the token counts. Nothing else says so, no text and no other header |
+| `401` with a cause of `SIGN_IN_CHECK_ENDING_CAUSES` | the token no longer counts: `401`, body and `WWW-Authenticate` passed on byte for byte. The token's open streams end at once with a comment line |
+| `401` whose only cause is `SessionCredentialMissing` | the address has looked, and knows no sign-in of the token's person. `503` with `Retry-After: 5` for a token issued less than 30 s ago, else `401`, body and `WWW-Authenticate` passed on like those of an ending cause; a token without `iat` is not a new one |
+| `503` whose only cause is `SignInBlocked` | the person is blocked: `503` with `Retry-After: 5`, the body passed on byte for byte. The token's open streams end at once with the comment line `sign-in blocked` |
+| anything else: a `400` without the header, a `401` with another cause or none, a `200` event stream (closed at once), another `4xx`, any other `5xx` (`SignInUnknown` among them), a redirect, no answer in time, a body that cannot be read | unknown |
+
+The `401` with `TokenAudienceMismatch` is for a token issued for sse-proxy alone (`TOKEN_AUDIENCE`): the address does not accept it for itself, and says what
+it knows of the sign-in. Such a token is shown to the address like any other.
+
+An answer of up to 512 bytes is passed on byte for byte to everybody who gets it. A longer one, up to 4 KB, goes in full to the request that asked; a request that
+uses it again gets a short one with the same status, cause and headers. An answer of more than 4 KB is unknown.
+
+**How long an answer is used.**
+
+| | the address answers | it does not |
+|---|---|---|
+| ordinary routes | an answer is used again for 5 s, from the start of its question | an answer that the token counts is used until it is 30 s old; any other token gets `503` with `Retry-After: 5` |
+| a stream that opens | always a new question | `503`, after one retry |
+| an open stream | asked every `SIGN_IN_CHECK_INTERVAL` | asked every 5 s; ends after `SIGN_IN_CHECK_GIVE_UP_AFTER` |
+
+- `SessionEnded` is final: it is kept until the token expires, and no later answer undoes it. The other causes can pass by themselves (a clock that is behind),
+  so such an answer is used for 5 s and a later one replaces it.
+- That no sign-in is known is never final. It is used again for 2 s, and an older answer that the token counts is not used after it. An open stream ends, with
+  the comment line `no sign-in found`, when two such answers in a row were asked for at least 5 s apart; "in a row" means without an answer that the token counts.
+- That the person is blocked is never final either. It is used again for 2 s, and an older answer that the token counts is not used after it.
+- An ordinary route waits at most 1 s for an answer, the retry included, and then does not ask about that token again for 2 s. An answer to `/events` or
+  `/audit` that is already being made is finished.
+- 10,000 answers are remembered, in memory only, under a hash of the token. In a full table the oldest answer that a token counts gives way. An answer that keeps a
+  token out gets a place beyond that number, up to 20,000 in all (at most about 17 MB, about 11 MB for answers of about 250 bytes); `SessionEnded` is never pushed out. An answer without a place is used for the request that
+  asked, and the next request asks again: `sse_proxy_sign_in_not_stored_total` counts these answers, and a warning comes at most once a minute. At the
+  limit an answer without a place is not remembered, `SessionEnded` included: the address is asked at each request, and its answer at that moment holds.
+- After a restart nothing is remembered, so while the address does not answer every one of these routes is a `503`.
+
+**How soon tokens issued before the sign-out stop working.** Counted from the moment the address no longer says that the token counts, with the default settings:
+
+| | the address answers | it gives no clear answer |
+|---|---|---|
+| ordinary routes | up to 5 s | up to 30 s |
+| an open stream | up to 30 s, plus the time of the question; 5 s more when it says that no sign-in is known | about 65 s, up to 70 s when the questions run into their limit |
+
+The address's own delay comes on top. An answer that is already being made is finished.
+
+**What is needed.** An address that sends the header, with its own view of the sign-ins in order: for snowplow, the route `/refreshes` of 1.12.106 or later,
+with its cache and live updates on and `AUTHN_NAMESPACE` set. That version has to run **before** `SIGN_IN_CHECK_URL` is set, and `SIGN_IN_CHECK_URL` is emptied
+**before** an older snowplow comes back: with an older one every route is a `503`. Where network rules are enforced, sse-proxy needs a way out to it.
+
+**What to watch.** `sse_proxy_sign_in_refusals_total`, `sse_proxy_sign_in_unavailable_total` (`503`) and `sse_proxy_sign_in_stale_total` (served on an older
+answer), each by `route`; `sse_proxy_sign_in_not_found_total` by `route` and `status`; `sse_proxy_sign_in_questions_total`, `sse_proxy_sign_in_unknown_total`, `sse_proxy_streams_ended_sign_in_total`. The warning
+`refused: the sign-in check gave no clear answer` comes at most once a minute, with the route, the number held back and `why`: `no_header` (a `400` without
+the header), `cause`, `status`, `event_stream`, `body`, `no_answer`, `timeout`, `no_place` or `asked_just_now`.
+The INFO line `refused: the sign-in check refused the token` comes at most once a minute per cause, with the route, the cause and the number held back. A caller
+that leaves while the check is waited for gets `499` and is in none of these numbers but the questions and, when its question got no clear answer, `sse_proxy_sign_in_unknown_total`.
 
 ## OpenTelemetry (`telemetry.go`) — gated, default-off
 

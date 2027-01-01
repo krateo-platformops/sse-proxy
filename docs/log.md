@@ -11,6 +11,15 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2026-12-29 — the sign-in check holds on every route that takes a token
+With `SIGN_IN_CHECK_URL` set, every route that takes a token asks it: `/events`, `/audit`, `/openapi.json` and the notification streams. Ordinary routes use an answer
+again for 5 seconds; `SessionEnded` is kept until the token expires. Only the header `X-Snowplow-Sign-In: current` says that a token counts;
+the address sends it when it has looked, and it can also come with the `401` for a token issued for sse-proxy alone. So snowplow 1.12.106 or later
+has to run before the address is set, and the address is emptied before an older one comes back; else every route is a `503`. `SIGN_IN_CHECK_CLEAR_HEADER` is gone (the proxy does not start while it is set), and `SIGN_IN_CHECK_GIVE_UP_AFTER`
+is 1 minute by default. A token of a person of whom the address knows no sign-in gets the address's `401` (`SessionCredentialMissing`), or `503` while it is younger
+than 30 seconds; one of a blocked person gets the address's `503`. With no address nothing is asked. In every
+case `Retry-After` is readable by a browser, and the `503` for an unavailable signing key has a fixed text ([configuration](./configuration.md#sign-in-check-signingo--opt-in-off-by-default)).
+
 ## 2026-12-28 — a token's audience is checked, as in snowplow (1.12.1)
 A token that carries an `aud` is accepted only when it lists a name in the new variable `TOKEN_AUDIENCE`; otherwise the answer is `401` with the cause
 `TokenAudienceMismatch`. A token without `aud`, which every sign-in token is, is accepted as before. The check is in `validate` (`auth.go`), the one place
