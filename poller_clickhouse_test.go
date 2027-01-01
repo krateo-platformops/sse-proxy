@@ -22,7 +22,13 @@ func chEvent(t *testing.T, base string, nanos int64, version int, message string
 
 func TestPollClickHouse(t *testing.T) {
 	base := chURL(t)
-	chReset(t, base)
+	for _, form := range chLogsForms {
+		t.Run(form.name, func(t *testing.T) { testPollClickHouse(t, base, form.keys) })
+	}
+}
+
+func testPollClickHouse(t *testing.T, base, keys string) {
+	chResetLogs(t, base, keys)
 	h := newHub()
 	c := newClient("", nil)
 	h.register(c)
@@ -60,7 +66,13 @@ func TestPollClickHouse(t *testing.T) {
 // Three days of events, two million rows: a poll reads a few granules, not the table.
 func TestPollClickHouse_ReadsTheNewestGranules(t *testing.T) {
 	base := chURL(t)
-	chReset(t, base)
+	for _, form := range chLogsForms {
+		t.Run(form.name, func(t *testing.T) { testPollReadsTheNewestGranules(t, base, form.keys) })
+	}
+}
+
+func testPollReadsTheNewestGranules(t *testing.T, base, keys string) {
+	chResetLogs(t, base, keys)
 	now := time.Now().Unix()
 	const rows = 2000000
 	chExec(t, base, fmt.Sprintf(`INSERT INTO otel_logs (Timestamp, ServiceName, Body, ResourceAttributes)

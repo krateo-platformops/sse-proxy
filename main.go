@@ -904,13 +904,10 @@ const namespacePredicatePlaceholder = "/*NAMESPACE_PREDICATE*/"
 // parameter. (Single % in formatDateTime is correct: this string is NOT passed
 // through fmt.Sprintf, unlike pollSQL.)
 //
-// THE WINDOW COMPARES TimestampTime, the second column of otel_logs' PRIMARY KEY
-// (ServiceName, TimestampTime) and the column the table is PARTITIONed by
-// (toDate(TimestampTime)). Timestamp is only the third ORDER BY column and is
-// not in the primary key. TimestampTime is DEFAULT toDateTime(Timestamp), so
-// `TimestampTime >= since` selects exactly the rows `Timestamp >= since` did
-// for an integer since (verified on a production cluster: 0 of 1,087,645 k8s-events rows
-// differ).
+// THE WINDOW COMPARES BOTH TIME COLUMNS, as the poll does. otel_logs exists in two forms: one is partitioned and ordered by
+// TimestampTime, the other by Timestamp, and each skips parts and granules only on its own column. TimestampTime is DEFAULT
+// toDateTime(Timestamp), Timestamp cut to the second, so for a whole second `since` the two predicates select the same rows,
+// whatever the server's time zone: since is a unix time in both.
 const eventsSQLTemplate = `SELECT
     toUnixTimestamp(Timestamp)                                                      AS ts_unix,
     ifNull(LogAttributes['krateo.io/composition-id'], '')                           AS composition_id,
@@ -934,6 +931,7 @@ FROM otel_logs
 WHERE ResourceAttributes['telemetry.source'] = 'k8s-events'
   AND JSONExtractString(Body, 'object', 'reason') != ''/*COMPOSITION_PREDICATE*//*NAMESPACE_PREDICATE*/
   AND TimestampTime >= toDateTime({since:Int64})
+  AND Timestamp >= toDateTime64({since:Int64}, 9)
 ORDER BY Timestamp DESC
 LIMIT {limit:UInt32}
 FORMAT JSONEachRow`
@@ -1032,13 +1030,14 @@ func clickhouseReasonParam(reason string) (string, error) {
 // The first predicate is therefore a superset of the second, and the
 // conjunction selects exactly the rows the JSON predicate alone selected.
 //
-// A tenant sees events from the creation of its namespace onwards: a lower bound on TimestampTime prunes
+// A tenant sees events from the creation of its namespace onwards: a lower bound on both time columns prunes
 // by time (min_since), and the arrayExists below is the authority, an event passing only in its own
 // namespace and from that namespace's own start (nsScope.since). All bound: namespaces Array(String),
 // sinces Array(Int64) in the same order, min_since Int64.
 const namespaceFilter = "\n  AND ResourceAttributes['k8s.namespace.name'] IN {namespaces:Array(String)}" +
 	"\n  AND JSONExtractString(Body, 'object', 'involvedObject', 'namespace') IN {namespaces:Array(String)}" +
 	"\n  AND TimestampTime >= toDateTime({min_since:Int64})" +
+	"\n  AND Timestamp >= toDateTime64({min_since:Int64}, 9)" +
 	"\n  AND arrayExists((n, s) -> JSONExtractString(Body, 'object', 'involvedObject', 'namespace') = n" +
 	" AND Timestamp >= toDateTime64(s, 9), {namespaces:Array(String)}, {sinces:Array(Int64)})"
 
@@ -1049,7 +1048,7 @@ const namespaceFilter = "\n  AND ResourceAttributes['k8s.namespace.name'] IN {na
 // THE DEFAULT IS THE MAXIMUM, so a request without ?window= returns what it
 // returned before every read was bounded: the newest rows the table holds, and
 // no consumer has to change. The bound still matters with no window named: it
-// is on TimestampTime, the primary-key and partition column, so the read skips
+// is on both time columns, one of which the table is partitioned by, so the read skips
 // any part older than 7 days that TTL has not merged away yet, and no query
 // without a time bound can be built. What keeps the default cheap is the
 // stepped plan below (1h, 24h, then 168h, stopping at the first window that
