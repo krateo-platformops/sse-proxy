@@ -70,7 +70,7 @@ const openAPIDocumentTemplate = `{
           "499": { "$ref": "#/components/responses/CallerClosed" },
           "500": { "$ref": "#/components/responses/InternalError" },
           "503": {
-            "description": "Either authn's signing key is unavailable (a plumbing Status body), or the server runs without RBAC scoping (an AuditScopingDisabled body).",
+            "description": "Either authn's signing key is unavailable or the optional sign-in check gave no clear answer or says that the person is blocked (a Status body), or the server runs without RBAC scoping (an AuditScopingDisabled body).",
             "content": {
               "application/json": { "schema": { "oneOf": [{ "$ref": "#/components/schemas/Status" }, { "$ref": "#/components/schemas/AuditScopingDisabled" }] } }
             }
@@ -103,6 +103,7 @@ const openAPIDocumentTemplate = `{
         "responses": {
           "200": { "description": "The OpenAPI document.", "content": { "application/json": { "schema": { "type": "object" } } } },
           "401": { "$ref": "#/components/responses/Unauthorized" },
+          "499": { "$ref": "#/components/responses/CallerClosed" },
           "503": { "$ref": "#/components/responses/KeyUnavailable" }
         }
       }
@@ -131,8 +132,8 @@ const openAPIDocumentTemplate = `{
     },
     "responses": {
       "BadRequest": { "description": "A malformed composition_id or window.", "content": { "text/plain": { "schema": { "type": "string" } } } },
-      "Unauthorized": { "description": "No credentials, an expired or invalid token, a token issued for another recipient (details.causes[0].reason is TokenAudienceMismatch), or a token in the query string.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } },
-      "KeyUnavailable": { "description": "authn's signing key could not be fetched, or holds no key for the token's kid. Says nothing about the token.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } },
+      "Unauthorized": { "description": "No credentials, an expired or invalid token, a token issued for another recipient (details.causes[0].reason is TokenAudienceMismatch), with the optional sign-in check on a token issued before the person's sign-out (SessionEnded) or one of a person without a known sign-in (SessionCredentialMissing), or a token in the query string.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } },
+      "KeyUnavailable": { "description": "authn's signing key could not be fetched, or holds no key for the token's kid; or the optional sign-in check gave no clear answer or says that the person is blocked (details.causes[0].reason is SignInBlocked), both with Retry-After.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } } },
       "CallerClosed": { "description": "The caller went away before the answer. No body." },
       "InternalError": { "description": "ClickHouse or RBAC scope resolution failed. The server fails closed: it never widens access on an error.", "content": { "text/plain": { "schema": { "type": "string", "const": "internal error" } } } }
     },
@@ -261,6 +262,7 @@ const notificationsOperation = `{
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
+          "499": { "$ref": "#/components/responses/CallerClosed" },
           "500": { "$ref": "#/components/responses/InternalError" },
           "503": { "$ref": "#/components/responses/KeyUnavailable" }
         }

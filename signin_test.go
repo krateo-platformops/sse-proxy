@@ -6,7 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +25,35 @@ import (
 const signInMissingSub = `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"missing 'sub' query parameter","reason":"BadRequest","code":400}` + "\n"
 
 const signInExpiredBody = `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"the bearer token has expired","reason":"Unauthorized","code":401,"details":{"causes":[{"reason":"TokenExpired","message":"the bearer token has expired; log in again"}]}}` + "\n"
+
+// signInAnswers are the answers of the other end as it sends them (testdata/sign_in_answers.json), by case.
+var signInAnswers = func() map[string]recordedAnswer {
+	b, err := os.ReadFile("testdata/sign_in_answers.json")
+	if err != nil {
+		panic(err)
+	}
+	var all []recordedAnswer
+	if err := json.Unmarshal(b, &all); err != nil {
+		panic(err)
+	}
+	m := map[string]recordedAnswer{}
+	for _, a := range all {
+		m[a.Case] = a
+	}
+	return m
+}()
+
+type recordedAnswer struct {
+	Case    string      `json:"case"`
+	Status  int         `json:"status"`
+	Headers http.Header `json:"headers"`
+	Body    string      `json:"body"`
+}
+
+var (
+	signInNoSecretBody = signInAnswers["no Secret"].Body
+	signInBlockedBody  = signInAnswers["blocked"].Body
+)
 
 // fakeSignIn answers the question the way its mode says; the mode can change while a test runs.
 type fakeSignIn struct {
@@ -97,25 +126,105 @@ func (f *fakeSignIn) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":401,"details":{"causes":[{"reason":` + strconv.Quote(cause) + `}]}}` + "\n"))
 		return
 	}
+	if v, ok := strings.CutPrefix(mode, "long="); ok { // "long=<bytes>,<cause>": a body of exactly that length
+		size, cause, _ := strings.Cut(v, ",")
+		n, _ := strconv.Atoi(size)
+		code := http.StatusUnauthorized
+		if cause == "SignInBlocked" {
+			code = http.StatusServiceUnavailable
+		}
+		head := `{"kind":"Status","status":"Failure","code":` + strconv.Itoa(code) + `,"details":{"causes":[{"reason":` + strconv.Quote(cause) + `}]},"message":"`
+		w.Header().Set("WWW-Authenticate", `Bearer error="long_answer"`)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(head + strings.Repeat("x", n-len(head)-3) + "\"}\n"))
+		return
+	}
+	if name, ok := strings.CutPrefix(mode, "recorded="); ok { // an answer of testdata/sign_in_answers.json
+		name, bare := strings.CutSuffix(name, ", without the header")
+		a, known := signInAnswers[name]
+		if !known {
+			panic("no such answer: " + name)
+		}
+		for k, v := range a.Headers {
+			if !bare || k != "X-Snowplow-Sign-In" {
+				w.Header()[k] = v
+			}
+		}
+		w.WriteHeader(a.Status)
+		_, _ = w.Write([]byte(a.Body))
+		return
+	}
 	switch mode {
 	case "nocause401":
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":401,"details":{"causes":[]}}` + "\n"))
-	case "clearhdr": // the header says the token counts; the text says something else
-		w.Header().Set("X-Snowplow-Refreshes-Cause", "SubscriptionMissing")
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"message":"the subscription is missing"}`))
-	case "otherhdr": // the header names another cause although the text is the documented one
-		w.Header().Set("X-Snowplow-Refreshes-Cause", "SomethingElse")
+	case "clear": // the other end has looked, and the token counts
+		w.Header().Set("X-Snowplow-Sign-In", "current")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(signInMissingSub))
-	case "clear":
+	case "oldtext", "oldhdr", "wrongvalue", "twice": // the documented 400 without that proof
+		switch mode {
+		case "oldhdr":
+			w.Header().Set("X-Snowplow-Refreshes-Cause", "SubscriptionMissing")
+		case "wrongvalue":
+			w.Header().Set("X-Snowplow-Sign-In", "currently")
+		case "twice":
+			w.Header().Add("X-Snowplow-Sign-In", "current")
+			w.Header().Add("X-Snowplow-Sign-In", "current")
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(signInMissingSub))
+	case "named", "namedother", "namedtwo": // a 401 with the proof; only "named" has the one right cause
+		causes := map[string]string{
+			"named":      `{"reason":"TokenAudienceMismatch"}`,
+			"namedother": `{"reason":"TokenMissing"}`,
+			"namedtwo":   `{"reason":"TokenAudienceMismatch"},{"reason":"TokenMissing"}`,
+		}[mode]
+		w.Header().Set("X-Snowplow-Sign-In", "current")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":401,"details":{"causes":[` + causes + `]}}` + "\n"))
+	case "nosecret", "nosecret403", "nosecrettwo", "nosecretother": // only the first is the agreed answer
+		status, body := http.StatusUnauthorized, signInNoSecretBody
+		switch mode {
+		case "nosecret403":
+			status = http.StatusForbidden
+		case "nosecrettwo":
+			body = strings.Replace(body, `"causes":[`, `"causes":[{"reason":"TokenMissing"},`, 1)
+		case "nosecretother":
+			body = strings.Replace(body, "SessionCredentialMissing", "SessioncredentialMissing", 1)
+			w.Header().Set("X-Snowplow-Sign-In", "current")
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	case "blocked", "blocked403", "blockedtwo", "blockedother", "signinunknown": // only the first says "blocked"
+		status, body := http.StatusServiceUnavailable, signInBlockedBody
+		switch mode {
+		case "blocked403":
+			status = http.StatusForbidden
+		case "blockedtwo":
+			body = strings.Replace(body, `"causes":[`, `"causes":[{"reason":"TokenMissing"},`, 1)
+		case "blockedother":
+			body = strings.Replace(body, "SignInBlocked", "Signinblocked", 1)
+		case "signinunknown":
+			body = strings.Replace(body, "SignInBlocked", "SignInUnknown", 1)
+		}
+		w.Header().Set("Retry-After", "5")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	case "200current":
+		w.Header().Set("X-Snowplow-Sign-In", "current")
+		w.WriteHeader(http.StatusOK)
+	case "503current":
+		w.Header().Set("X-Snowplow-Sign-In", "current")
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case "ended":
 		body, _ := os.ReadFile("testdata/session_ended_401.json")
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
@@ -171,7 +280,7 @@ func testSignInChecker(t *testing.T, f *fakeSignIn, interval, giveUp, timeout ti
 
 // askOnce is a request's question at the start, with its hold on the entry given back.
 func askOnce(c *signInChecker, tok string) signInAnswer {
-	a, e := c.checkAtOpen(context.Background(), tok)
+	a, e := c.checkAtOpen(context.Background(), tok, time.Now().Add(time.Hour))
 	if e != nil {
 		c.release(e)
 	}
@@ -320,7 +429,7 @@ func TestSignIn_MutationA401ReadAsUnknownTurnsTheRefusalTestRed(t *testing.T) {
 }
 
 func TestSignIn_UnknownAtTheStartIs503AndNoStream(t *testing.T) {
-	for _, mode := range []string{"500", "404", "other400", "malformed401", "stream", "hang", "redirect"} {
+	for _, mode := range []string{"500", "404", "other400", "oldtext", "oldhdr", "wrongvalue", "twice", "namedother", "namedtwo", "200current", "503current", "nosecret403", "nosecrettwo", "nosecretother", "blocked403", "blockedtwo", "blockedother", "signinunknown", "malformed401", "stream", "hang", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newFakeSignIn(t, mode)
 			c := testSignInChecker(t, f, time.Second, time.Minute, 300*time.Millisecond, 8)
@@ -419,7 +528,7 @@ func TestSignIn_TheShareKeyIsAHashOfTheTokenAndTheEntryGoesWithTheRequest(t *tes
 	f := newFakeSignIn(t, "clear")
 	c := testSignInChecker(t, f, time.Second, time.Minute, 2*time.Second, 8)
 	tok := mintFor(t, "alice-the-person", time.Hour)
-	_, e := c.checkAtOpen(context.Background(), tok)
+	_, e := c.checkAtOpen(context.Background(), tok, time.Now().Add(time.Hour))
 	if e == nil {
 		t.Fatal("a clear answer must hand back the held entry")
 	}
@@ -428,8 +537,8 @@ func TestSignIn_TheShareKeyIsAHashOfTheTokenAndTheEntryGoesWithTheRequest(t *tes
 		t.Fatalf("%d entries, want 1", len(c.entries))
 	}
 	for k := range c.entries {
-		if k != sha256.Sum256([]byte(tok)) {
-			t.Fatal("the key is not the SHA-256 of the token")
+		if k != signInKey(tok) {
+			t.Fatal("the key is not the hash of the token")
 		}
 	}
 	c.mu.Unlock()
@@ -599,7 +708,7 @@ func TestSignIn_ConfigurationIsValidatedAndTheErrorRepeatsNoValue(t *testing.T) 
 	t.Setenv(envSignInCheckURL, "http://check.example.svc:8080/path")
 	t.Setenv(envSignInCheckInterval, "7s")
 	c, on, err := loadSignInConfig()
-	if err != nil || !on || c.interval != 7*time.Second || c.giveUpAfter != 5*time.Minute || c.timeout != 2*time.Second || c.maxInFlight != 8 {
+	if err != nil || !on || c.interval != 7*time.Second || c.giveUpAfter != time.Minute || c.timeout != 2*time.Second || c.maxInFlight != 8 {
 		t.Fatalf("defaults and override wrong: %+v on=%v err=%v", c, on, err)
 	}
 }
@@ -713,17 +822,17 @@ func TestSignIn_AFirstCallerThatLeavesDoesNotSpoilTheAnswerForTheOthers(t *testi
 	f := newFakeSignIn(t, "clear")
 	f.delay.Store(int64(300 * time.Millisecond))
 	c := testSignInChecker(t, f, time.Second, time.Minute, 2*time.Second, 8)
-	e := c.acquire(mintFor(t, "alice", time.Hour))
+	e := c.acquire(mintFor(t, "alice", time.Hour), time.Now().Add(time.Hour))
 	defer c.release(e)
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	first := make(chan signInAnswer, 1)
-	go func() { first <- c.fresh(ctx1, e, time.Time{}) }()
+	go func() { first <- c.fresh(ctx1, e, time.Time{}, c.sem) }()
 	time.Sleep(60 * time.Millisecond)
 	cancel1() // the first person closes the tab while the question is out
 	if a := <-first; a.kind != signInUnknown {
 		t.Fatalf("the caller that left got %v, want unknown for itself", a.kind)
 	}
-	if a := c.fresh(context.Background(), e, time.Time{}); a.kind != signInClear {
+	if a := c.fresh(context.Background(), e, time.Time{}, c.sem); a.kind != signInClear {
 		t.Fatalf("the second caller got kind %v, want the clear answer the question brought", a.kind)
 	}
 	if n := f.requests.Load(); n != 1 {
@@ -823,49 +932,6 @@ func TestSignIn_NothingIsLeftWhenTheLastStreamEnds(t *testing.T) {
 		c.client.CloseIdleConnections() // the connections to the fake are the test's, not the check's
 		return runtime.NumGoroutine() <= base+2
 	})
-}
-
-// --- scope: the streams only ---------------------------------------------------------------------
-
-func TestSignIn_OnlyTheStreamRoutesAskTheCheck(t *testing.T) {
-	_, routes := buildMux(config{}, testAuthConfig(), newHub(), &http.Client{Transport: emptyJSONTransport{}}, nil, nil)
-	got := map[string]bool{}
-	for _, r := range routes {
-		got[r.pattern] = r.signInCheck
-	}
-	want := map[string]bool{"/notifications": true, "/notifications/": true, "/events": false, "/audit": false, "/openapi.json": false, "/health": false}
-	if len(got) != len(want) {
-		t.Fatalf("routes %v, want exactly %v", got, want)
-	}
-	for p, w := range want {
-		if g, ok := got[p]; !ok || g != w {
-			t.Fatalf("route %s: signInCheck=%v (registered=%v), want %v", p, g, ok, w)
-		}
-	}
-}
-
-func TestSignIn_OrdinaryReadsAskNothingAndBehaveAsToday(t *testing.T) {
-	f := newFakeSignIn(t, "hang") // the other side does not answer
-	c := testSignInChecker(t, f, time.Second, time.Minute, 300*time.Millisecond, 8)
-	with := signInRouter(authWith(c))
-	without := signInRouter(testAuthConfig())
-	tok := mintFor(t, "alice", time.Hour)
-	for _, path := range []string{"/events", "/audit", "/openapi.json"} {
-		ra := httptest.NewRequest(http.MethodGet, path, nil)
-		ra.Header.Set("Authorization", "Bearer "+tok)
-		rb := httptest.NewRequest(http.MethodGet, path, nil)
-		rb.Header.Set("Authorization", "Bearer "+tok)
-		a, b := serveOnce(with, ra), serveOnce(without, rb)
-		if a.Code != b.Code {
-			t.Fatalf("%s: with the check on and nobody answering: %d; today: %d", path, a.Code, b.Code)
-		}
-		if a.Code == http.StatusServiceUnavailable && strings.Contains(a.Body.String(), "sign-in check") {
-			t.Fatalf("%s was refused because of the check", path)
-		}
-	}
-	if n := f.requests.Load(); n != 0 {
-		t.Fatalf("the ordinary reads asked the check %d times, want 0", n)
-	}
 }
 
 // --- named causes ----------------------------------------------------------------------------------
@@ -991,11 +1057,10 @@ func TestSignIn_TheListIsASettingAndANarrowListNarrows(t *testing.T) {
 func TestSignIn_TheListAndTheHeaderAreReadFromTheEnvironment(t *testing.T) {
 	t.Setenv(envSignInCheckURL, "http://check.example.svc:8080/x")
 	c, on, err := loadSignInConfig()
-	if err != nil || !on || strings.Join(c.endingCauses, ",") != "SessionEnded,TokenExpired,TokenInvalid,KeyNotPublished" || c.clearHeader != "X-Snowplow-Refreshes-Cause:SubscriptionMissing" {
+	if err != nil || !on || strings.Join(c.endingCauses, ",") != "SessionEnded,TokenExpired,TokenInvalid,KeyNotPublished" {
 		t.Fatalf("defaults wrong: %+v on=%v err=%v", c, on, err)
 	}
 	t.Setenv(envSignInEndingCauses, " A , B,,C ")
-	t.Setenv(envSignInClearHeader, "X-Other: Yes")
 	c, _, err = loadSignInConfig()
 	if err != nil || strings.Join(c.endingCauses, ",") != "A,B,C" {
 		t.Fatalf("list not read: %+v err=%v", c, err)
@@ -1009,48 +1074,20 @@ func TestSignIn_TheListAndTheHeaderAreReadFromTheEnvironment(t *testing.T) {
 			t.Errorf("the error repeats the value %q", bad)
 		}
 	}
-	t.Setenv(envSignInEndingCauses, "A")
-	for _, bad := range []string{"NoColon", ":v", "n:", "bad name:v"} {
-		t.Setenv(envSignInClearHeader, bad)
-		if _, _, err := loadSignInConfig(); err == nil {
-			t.Errorf("header setting %q was accepted", bad)
+	for _, own := range []string{signInNoSecretCause, causeTokenAudienceMismatch} {
+		t.Setenv(envSignInEndingCauses, "SessionEnded, "+own)
+		if _, on, err := loadSignInConfig(); err == nil || on || !strings.Contains(err.Error(), own) {
+			t.Errorf("%s in the list must stop the start, with an error that names it: on=%v err=%v", own, on, err)
 		}
 	}
-}
-
-// --- the answer "the token counts" ------------------------------------------------------------------
-
-func TestSignIn_TheHeaderDecidesAndBeatsTheText(t *testing.T) {
-	f := newFakeSignIn(t, "clearhdr") // the text says something else; the header says the token counts
-	c := testSignInChecker(t, f, time.Second, time.Minute, 2*time.Second, 8)
-	ctx, cancel := context.WithCancel(context.Background())
-	w, done := serveStream(signInRouter(authWith(c)), openRequest(mintFor(t, "alice", time.Hour)).WithContext(ctx))
-	waitFor(t, "the stream to open on the header alone", 2*time.Second, func() bool { return strings.HasPrefix(w.String(), ": connected\n\n") })
-	cancel()
-	<-done
-}
-
-func TestSignIn_AHeaderWithAnotherValueBeatsTheDocumentedText(t *testing.T) {
-	f := newFakeSignIn(t, "otherhdr") // the text is the documented one, the header names another cause
-	c := testSignInChecker(t, f, time.Second, time.Minute, 300*time.Millisecond, 8)
-	if w := serveOnce(signInRouter(authWith(c)), openRequest(mintFor(t, "alice", time.Hour))); w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status %d, want 503: the header decides and it does not say that the token counts", w.Code)
+	t.Setenv(envSignInEndingCauses, "A")
+	t.Setenv(envSignInClearHeader, "X-Snowplow-Refreshes-Cause:SubscriptionMissing")
+	if _, on, err := loadSignInConfig(); err == nil || on || !strings.Contains(err.Error(), envSignInClearHeader) || strings.Contains(err.Error(), "SubscriptionMissing") {
+		t.Errorf("the setting of the older versions must stop the start, with an error that names it and not its value: on=%v err=%v", on, err)
 	}
-}
-
-func TestSignIn_WithoutTheHeaderTheTextStillDecidesAndTheHeaderNameIsASetting(t *testing.T) {
-	f := newFakeSignIn(t, "clear")
-	c := testSignInChecker(t, f, time.Second, time.Minute, 2*time.Second, 8)
-	if a := askOnce(c, mintFor(t, "alice", time.Hour)); a.kind != signInClear {
-		t.Fatalf("the documented text alone did not count: kind %v", a.kind)
-	}
-	f2 := newFakeSignIn(t, "clearhdr")
-	cfg := baseSignInCfg()
-	cfg.timeout = 300 * time.Millisecond
-	cfg.clearHeader = "X-Other:Yes" // another header name: the snowplow header is not read any more
-	c2 := testSignInCheckerCfg(t, f2, cfg)
-	if a := askOnce(c2, mintFor(t, "alice", time.Hour)); a.kind != signInUnknown {
-		t.Fatalf("with another header name the snowplow header must not count: kind %v", a.kind)
+	t.Setenv(envSignInCheckURL, "")
+	if _, on, err := loadSignInConfig(); on || err != nil {
+		t.Errorf("with the check off the old setting must do nothing: on=%v err=%v", on, err)
 	}
 }
 
@@ -1059,7 +1096,7 @@ func TestSignIn_WithoutTheHeaderTheTextStillDecidesAndTheHeaderNameIsASetting(t 
 func TestSignIn_AStreamAlreadyToldToEndIsNotKeptByALaterClear(t *testing.T) {
 	f := newFakeSignIn(t, "clear")
 	c := testSignInChecker(t, f, 100*time.Millisecond, time.Minute, 300*time.Millisecond, 8)
-	e := c.acquire(mintFor(t, "alice", time.Hour))
+	e := c.acquire(mintFor(t, "alice", time.Hour), time.Now().Add(time.Hour))
 	defer c.release(e)
 	sub1 := c.subscribe(e)
 	f.set("cause=SessionEnded")

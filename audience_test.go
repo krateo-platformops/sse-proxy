@@ -49,6 +49,12 @@ func signAud(t *testing.T, aud any, dur time.Duration) string {
 	if _, leaveOut := aud.(noAud); !leaveOut {
 		claims["aud"] = aud
 	}
+	return signTheseClaims(t, claims)
+}
+
+// signTheseClaims signs exactly these claims.
+func signTheseClaims(t *testing.T, claims map[string]any) string {
+	t.Helper()
 	head, err := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": testKeyID})
 	if err != nil {
 		t.Fatal(err)

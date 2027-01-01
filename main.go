@@ -1451,7 +1451,7 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 			// server also exposes it. Omitting this would leave the header present on the
 			// wire, invisible to the only consumer that wants it, and the failure would look
 			// like the portal ignoring it.
-			w.Header().Set("Access-Control-Expose-Headers", scopeHeaderName)
+			w.Header().Add("Access-Control-Expose-Headers", scopeHeaderName) // Add: withCORS exposes Retry-After
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1511,6 +1511,18 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 			defer done()
 			signInEnd = sub.ch
 		}
+		// endedBySignIn is looked at before every message: select picks at random among what is ready,
+		// and nothing queued may be written once the stream has been told to end.
+		endedBySignIn := func() bool {
+			select {
+			case comment := <-signInEnd:
+				fmt.Fprintf(w, ": %s\n\n", comment)
+				flusher.Flush()
+				return true
+			default:
+				return false
+			}
+		}
 
 		for {
 			select {
@@ -1521,6 +1533,9 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 				flusher.Flush()
 				return
 			case <-keepalive.C:
+				if endedBySignIn() {
+					return
+				}
 				// SSE comment as a keepalive ping to prevent proxy timeouts.
 				fmt.Fprintf(w, ": keepalive\n\n")
 				flusher.Flush()
@@ -1549,6 +1564,9 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 				if !c.scope.Load().allows(msg.namespace, msg.ts) {
 					continue
 				}
+				if endedBySignIn() {
+					return
+				}
 				fmt.Fprintf(w, "event: %s\ndata: %s\n\n", msg.topic, msg.data)
 				flusher.Flush()
 			}
@@ -1566,8 +1584,9 @@ func handleSSE(h *hub, scoper *rbacScoper) http.HandlerFunc {
 type routeInfo struct {
 	pattern       string
 	authenticated bool
-	// signInCheck is true on the routes that ask the sign-in check (signin.go): /notifications and /notifications/.
-	signInCheck bool
+	// stream is true on the routes that keep a stream open. Every authenticated route asks the sign-in
+	// check (signin.go); a stream asks it anew when it opens, and again while it is open.
+	stream bool
 }
 
 // buildMux registers every route and returns the mux with the table of what it registered.
@@ -1582,10 +1601,9 @@ func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, 
 		routes = append(routes, routeInfo{pattern: pattern, authenticated: true})
 		mux.HandleFunc(pattern, auth.requireBearer(next))
 	}
-	// protectedStream is protected plus the sign-in check (a no-op while no address is configured): for the
-	// routes that keep a stream open until its token expires.
+	// protectedStream is protected for the routes that keep a stream open.
 	protectedStream := func(pattern string, next http.HandlerFunc) {
-		routes = append(routes, routeInfo{pattern: pattern, authenticated: true, signInCheck: true})
+		routes = append(routes, routeInfo{pattern: pattern, authenticated: true, stream: true})
 		mux.HandleFunc(pattern, auth.requireBearerStream(next))
 	}
 	open := func(pattern string, next http.HandlerFunc) {
@@ -1607,7 +1625,16 @@ func buildMux(cfg config, auth authConfig, h *hub, client *http.Client, scoper, 
 
 // newRouter builds every route; withCORS answers preflights before any authentication.
 func newRouter(cfg config, auth authConfig, h *hub, client *http.Client, scoper, auditScoper *rbacScoper) http.Handler {
-	mux, _ := buildMux(cfg, auth, h, client, scoper, auditScoper)
+	mux, routes := buildMux(cfg, auth, h, client, scoper, auditScoper)
+	if auth.signIn != nil {
+		var asking []string
+		for _, r := range routes {
+			if r.authenticated {
+				asking = append(asking, r.pattern)
+			}
+		}
+		slogInfo("sse-proxy", "sign-in check ON", slog.String("routes", strings.Join(asking, " ")))
+	}
 	return withCORS(mux)
 }
 

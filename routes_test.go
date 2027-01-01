@@ -92,6 +92,66 @@ func TestRouter_AnswersPreflightWithoutCredentials(t *testing.T) {
 	}
 }
 
+// exposes reports whether a page of another origin can read the header.
+func exposes(w *httptest.ResponseRecorder, name string) bool {
+	for _, v := range w.Header().Values("Access-Control-Expose-Headers") {
+		for _, n := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(n), name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Retry-After can be read cross-origin on every answer, a refusal too, next to what a route exposes itself.
+// Which origins are allowed is the same as without it, and credentials are not allowed.
+func TestRouter_ExposesRetryAfter(t *testing.T) {
+	router := newRouter(config{}, testAuthConfig(), newHub(), &http.Client{Transport: emptyJSONTransport{}}, nil, nil)
+	for _, route := range protectedRoutes {
+		for name, want := range map[string]int{"": http.StatusUnauthorized, mint(t, time.Hour): 0} {
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			r := httptest.NewRequest(http.MethodGet, route, nil).WithContext(ctx)
+			r.Header.Set("Origin", "http://portal.example")
+			if name != "" {
+				r.Header.Set("Authorization", "Bearer "+name)
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			cancel()
+			if want != 0 && w.Code != want || want == 0 && w.Code == http.StatusUnauthorized {
+				t.Fatalf("%s: status %d", route, w.Code)
+			}
+			if !exposes(w, "Retry-After") {
+				t.Errorf("%s, status %d: exposed %q, want Retry-After", route, w.Code, w.Header().Values("Access-Control-Expose-Headers"))
+			}
+			if got := w.Header().Values("Access-Control-Allow-Origin"); len(got) != 1 || got[0] != "*" || w.Header().Get("Access-Control-Allow-Credentials") != "" {
+				t.Errorf("%s: Allow-Origin %q, Allow-Credentials %q", route, got, w.Header().Get("Access-Control-Allow-Credentials"))
+			}
+			if route == "/events" && name != "" && (!exposes(w, eventsStatusHeader) || !exposes(w, eventsWindowHeader)) {
+				t.Errorf("/events: exposed %q, want its own two headers as well", w.Header().Values("Access-Control-Expose-Headers"))
+			}
+		}
+	}
+}
+
+// With scoping on, a stream exposes the scope header as well as Retry-After.
+func TestRouter_AStreamExposesTheScopeAndRetryAfter(t *testing.T) {
+	router := newRouter(config{}, testAuthConfig(), newHub(), &http.Client{Transport: emptyJSONTransport{}}, newTestScoper(fakeKubeAPI(t, nil), time.Minute), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	r := httptest.NewRequest(http.MethodGet, "/notifications", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer "+mint(t, time.Hour))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Header().Get(scopeHeaderName) != "team-a" {
+		t.Fatalf("status %d, scope %q; want 200 and team-a", w.Code, w.Header().Get(scopeHeaderName))
+	}
+	if !exposes(w, "Retry-After") || !exposes(w, scopeHeaderName) {
+		t.Fatalf("exposed %q, want both", w.Header().Values("Access-Control-Expose-Headers"))
+	}
+}
+
 // Only a real preflight skips authentication.
 func TestRouter_PlainOptionsStillRequiresCredentials(t *testing.T) {
 	router := testRouter()

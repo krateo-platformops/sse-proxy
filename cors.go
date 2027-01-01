@@ -15,6 +15,9 @@ import "net/http"
 // credentialed request read a "*" response. Never reflect the Origin or allow credentials
 // here, or cookie-authenticated events become readable cross-site.
 //
+// Retry-After is exposed on every answer, errors included: a browser does not show it to a cross-origin
+// reader otherwise. A handler that exposes headers of its own must Add to the list, not Set it.
+//
 // traceparent and tracestate are allowed because the portal can send them with these
 // requests when browser tracing is on, and main wraps the router to extract them.
 func withCORS(next http.Handler) http.Handler {
@@ -27,6 +30,7 @@ func withCORS(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
 		next.ServeHTTP(w, r)
 	})
 }

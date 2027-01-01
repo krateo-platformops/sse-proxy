@@ -263,13 +263,13 @@ func (k *kidRecorder) PublicKey(kid string) (*rsa.PublicKey, error) {
 // (expired/invalid) is 401. An inability to obtain authn's key (JWKS
 // unreachable / unknown kid) is a transient 503 that says nothing about the
 // token — mirroring snowplow, so an authn outage does not masquerade as a bad
-// credential. The 503 is also logged (logKeyUnavailable): it is our fault, and
-// before it was logged nowhere. A token meant for another recipient is a 401 with a cause of its own
+// credential. Its text is fixed: the cause can repeat what the key address said, and is in
+// the log only (logKeyUnavailable). A token meant for another recipient is a 401 with a cause of its own
 // (refuseAudience); its error also matches ErrTokenInvalid, so it is looked at before that.
 func (a authConfig) writeAuthError(w http.ResponseWriter, r *http.Request, kid string, err error) {
 	if errors.Is(err, jwtutil.ErrKeyUnavailable) {
 		a.logKeyUnavailable(r, kid, err)
-		_ = response.ServiceUnavailable(w, err)
+		_ = response.ServiceUnavailable(w, jwtutil.ErrKeyUnavailable)
 		return
 	}
 	if errors.Is(err, jwtutil.ErrAudienceMismatch) {
@@ -384,13 +384,14 @@ func (a authConfig) requireBearer(next http.HandlerFunc) http.HandlerFunc {
 	return a.bearer(next, false)
 }
 
-// requireBearerStream is requireBearer plus the optional sign-in check (signin.go), for the routes that
-// keep a stream open. With no address configured it is requireBearer.
+// requireBearerStream is requireBearer for the routes that keep a stream open: the sign-in check
+// (signin.go) is asked anew when the stream opens, and again while it is open. Every other route uses an
+// answer of the last few seconds. With no address configured the two are the same.
 func (a authConfig) requireBearerStream(next http.HandlerFunc) http.HandlerFunc {
 	return a.bearer(next, true)
 }
 
-func (a authConfig) bearer(next http.HandlerFunc, signInCheck bool) http.HandlerFunc {
+func (a authConfig) bearer(next http.HandlerFunc, stream bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if param := queryTokenParam(r); param != "" {
 			slogWarnCtx(r.Context(), "sse-proxy", "refused a token in the query string",
@@ -418,26 +419,51 @@ func (a authConfig) bearer(next http.HandlerFunc, signInCheck bool) http.Handler
 			_ = response.Unauthorized(w, jwtutil.ErrTokenInvalid)
 			return
 		}
-		// The optional sign-in check (signin.go): the person's token is shown to the configured
-		// address. A token that no longer counts is refused with that address's own body; no clear
-		// answer is a 503 and the stream is not opened.
+		// The optional sign-in check (signin.go), on EVERY route that takes a token: the person's token is
+		// shown to the configured address. One that no longer counts is refused with that address's own
+		// body, and so is one of a blocked person or of a person without a known sign-in (notFound); no clear
+		// answer is a 503.
 		var watch *signInWatch
-		if signInCheck && a.signIn != nil {
-			ans, entry := a.signIn.checkAtOpen(r.Context(), token)
+		if a.signIn != nil {
+			var ans signInAnswer
+			var entry *signInEntry
+			if stream {
+				ans, entry = a.signIn.checkAtOpen(r.Context(), token, claims.ExpiresAt.Time)
+			} else {
+				ans = a.signIn.checkShared(r.Context(), token, claims.ExpiresAt.Time)
+			}
 			switch ans.kind {
-			case signInRefused:
-				a.signIn.refusals.Add(r.Context(), 1)
-				slogInfoCtx(r.Context(), "sse-proxy", "refused: the sign-in check refused the token", slog.String("route", r.Pattern), slog.String("cause", truncate(ans.cause, 64)))
+			case signInClear:
+				if ans.stale {
+					a.signIn.stales.Add(r.Context(), 1, signInRoute(r))
+				}
+			case signInRefused, signInBlocked:
+				a.signIn.countRefused(r, ans)
+				if ans.kind == signInBlocked {
+					ans.writeBlocked(w)
+					return
+				}
 				ans.writeRefusal(w)
 				return
-			case signInUnknown:
-				slogWarnCtx(r.Context(), "sse-proxy", "refused: the sign-in check gave no clear answer", slog.String("route", r.Pattern))
-				w.Header().Set("Retry-After", "5")
-				_ = response.ServiceUnavailable(w, fmt.Errorf("the sign-in check is not answering; try again"))
+			case signInNoSecret:
+				var issued time.Time
+				if claims.IssuedAt != nil {
+					issued = claims.IssuedAt.Time
+				}
+				a.signIn.notFound(w, r, ans, issued)
+				return
+			default:
+				if callerGone(r) { // nobody waits for the answer: not a sign-in check without one
+					answerCallerGone(w, r, "sse-proxy", nil)
+					return
+				}
+				a.signIn.noAnswer(w, r, ans)
 				return
 			}
-			watch = &signInWatch{checker: a.signIn, entry: entry}
-			defer a.signIn.release(entry)
+			if entry != nil {
+				watch = &signInWatch{checker: a.signIn, entry: entry}
+				defer a.signIn.release(entry)
+			}
 		}
 		ctx := withUserInfo(r.Context(), claims.UserInfo)
 		ctx = withTokenExpiry(ctx, claims.ExpiresAt.Time)
