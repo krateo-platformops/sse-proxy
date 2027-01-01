@@ -63,8 +63,9 @@ failure is still a `500`.
 
 ### How the read stays cheap
 
-- The window is compared on `TimestampTime`, the `otel_logs` primary-key and partition
-  column, so it prunes parts and granules.
+- The window is compared on both time columns, `TimestampTime` and `Timestamp`, with the same
+  result as on either one. `otel_logs` exists in two forms, partitioned and ordered by the one or
+  the other, and the read skips parts and granules in both.
 - The request tries `1h`, then `24h`, then the requested window, stopping at the first that
   fills `limit`. A narrower window that already holds `limit` rows is provably the same
   answer as the wider one, because the query is `ORDER BY Timestamp DESC LIMIT n`.

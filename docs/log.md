@@ -11,6 +11,11 @@ timestamp: 2026-11-21T00:00:00Z
 
 Curated history, newest first.
 
+## 2027-01-01 — `GET /events` reads little in both forms of `otel_logs`
+A table partitioned and ordered by `Timestamp` skipped nothing for the window of `GET /events`, which was compared on `TimestampTime` only, so a narrow
+window read no less than a wide one. The window and the namespace's start are now compared on both columns, as the poll already did. The answers are the same,
+and no setting changes (`eventsSQLTemplate`, `namespaceFilter`).
+
 ## 2026-12-29 — the sign-in check holds on every route that takes a token
 With `SIGN_IN_CHECK_URL` set, every route that takes a token asks it: `/events`, `/audit`, `/openapi.json` and the notification streams. Ordinary routes use an answer
 again for 5 seconds; `SessionEnded` is kept until the token expires. Only the header `X-Snowplow-Sign-In: current` says that a token counts;

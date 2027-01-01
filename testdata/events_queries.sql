@@ -22,6 +22,7 @@ FROM otel_logs
 WHERE ResourceAttributes['telemetry.source'] = 'k8s-events'
   AND JSONExtractString(Body, 'object', 'reason') != ''
   AND TimestampTime >= toDateTime({since:Int64})
+  AND Timestamp >= toDateTime64({since:Int64}, 9)
 ORDER BY Timestamp DESC
 LIMIT {limit:UInt32}
 FORMAT JSONEachRow
@@ -50,6 +51,7 @@ WHERE ResourceAttributes['telemetry.source'] = 'k8s-events'
   AND JSONExtractString(Body, 'object', 'reason') != ''
   AND LogAttributes['krateo.io/composition-id'] = {composition_id:String}
   AND TimestampTime >= toDateTime({since:Int64})
+  AND Timestamp >= toDateTime64({since:Int64}, 9)
 ORDER BY Timestamp DESC
 LIMIT {limit:UInt32}
 FORMAT JSONEachRow
@@ -79,8 +81,10 @@ WHERE ResourceAttributes['telemetry.source'] = 'k8s-events'
   AND ResourceAttributes['k8s.namespace.name'] IN {namespaces:Array(String)}
   AND JSONExtractString(Body, 'object', 'involvedObject', 'namespace') IN {namespaces:Array(String)}
   AND TimestampTime >= toDateTime({min_since:Int64})
+  AND Timestamp >= toDateTime64({min_since:Int64}, 9)
   AND arrayExists((n, s) -> JSONExtractString(Body, 'object', 'involvedObject', 'namespace') = n AND Timestamp >= toDateTime64(s, 9), {namespaces:Array(String)}, {sinces:Array(Int64)})
   AND TimestampTime >= toDateTime({since:Int64})
+  AND Timestamp >= toDateTime64({since:Int64}, 9)
 ORDER BY Timestamp DESC
 LIMIT {limit:UInt32}
 FORMAT JSONEachRow
@@ -111,8 +115,10 @@ WHERE ResourceAttributes['telemetry.source'] = 'k8s-events'
   AND ResourceAttributes['k8s.namespace.name'] IN {namespaces:Array(String)}
   AND JSONExtractString(Body, 'object', 'involvedObject', 'namespace') IN {namespaces:Array(String)}
   AND TimestampTime >= toDateTime({min_since:Int64})
+  AND Timestamp >= toDateTime64({min_since:Int64}, 9)
   AND arrayExists((n, s) -> JSONExtractString(Body, 'object', 'involvedObject', 'namespace') = n AND Timestamp >= toDateTime64(s, 9), {namespaces:Array(String)}, {sinces:Array(Int64)})
   AND TimestampTime >= toDateTime({since:Int64})
+  AND Timestamp >= toDateTime64({since:Int64}, 9)
 ORDER BY Timestamp DESC
 LIMIT {limit:UInt32}
 FORMAT JSONEachRow

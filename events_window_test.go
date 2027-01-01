@@ -85,7 +85,7 @@ func TestBuildEventsQuery_AlwaysTimeBounded(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(q, "AND TimestampTime >= toDateTime({since:Int64})") {
+			if !strings.Contains(q, "AND TimestampTime >= toDateTime({since:Int64})") || !strings.Contains(q, "AND Timestamp >= toDateTime64({since:Int64}, 9)") {
 				t.Fatalf("window predicate missing:\n%s", q)
 			}
 			if params["since"] != strconv.FormatInt(testSince, 10) {
@@ -104,9 +104,9 @@ func TestBuildEventsQuery_AlwaysTimeBounded(t *testing.T) {
 	}
 }
 
-// TestBuildEventsQuery_WindowUsesPrimaryKeyColumn pins the window on
-// TimestampTime, the PRIMARY KEY / PARTITION column, never on a function of a
-// column. Mutation: compare toUnixTimestamp(Timestamp) and this fails.
+// TestBuildEventsQuery_WindowUsesPrimaryKeyColumn pins the window on the bare
+// time columns, which the table's keys and partitions hold, never on a function
+// of a column. Mutation: compare toUnixTimestamp(Timestamp) and this fails.
 func TestBuildEventsQuery_WindowUsesPrimaryKeyColumn(t *testing.T) {
 	q, _, err := buildEventsQuery(url.Values{}, nil, testSince)
 	if err != nil {

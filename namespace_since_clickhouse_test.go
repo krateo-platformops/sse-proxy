@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -53,20 +54,177 @@ CREATE TABLE krateo_audit (
   TraceId String, ServiceName LowCardinality(String), Body String,
   ResourceAttributes Map(LowCardinality(String), String),
   LogAttributes Map(LowCardinality(String), String)
-) ENGINE = MergeTree PARTITION BY toDate(TimestampTime) ORDER BY (toStartOfHour(Timestamp), Timestamp);
-CREATE TABLE otel_logs (
+) ENGINE = MergeTree PARTITION BY toDate(TimestampTime) ORDER BY (toStartOfHour(Timestamp), Timestamp)`
+
+const chLogsColumns = `CREATE TABLE otel_logs (
   Timestamp DateTime64(9) CODEC(Delta, ZSTD(1)),
   TimestampTime DateTime DEFAULT toDateTime(Timestamp),
   TraceId String, ServiceName LowCardinality(String), Body String,
   ResourceAttributes Map(LowCardinality(String), String),
   LogAttributes Map(LowCardinality(String), String)
-) ENGINE = MergeTree PARTITION BY toDate(TimestampTime) ORDER BY (ServiceName, TimestampTime, Timestamp)`
+) ENGINE = MergeTree `
+
+// The two forms otel_logs exists in: partitioned and ordered by TimestampTime, or by Timestamp.
+var chLogsForms = []struct {
+	name, keys  string
+	byTimestamp bool
+}{
+	{"by-TimestampTime", "PARTITION BY toDate(TimestampTime) ORDER BY (ServiceName, TimestampTime, Timestamp)", false},
+	{"by-Timestamp", "PARTITION BY toDate(Timestamp) ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)", true},
+}
 
 func chReset(t *testing.T, base string) {
+	chResetLogs(t, base, chLogsForms[0].keys)
+}
+
+// chResetLogs makes the tables anew, otel_logs with the given keys.
+func chResetLogs(t *testing.T, base, keys string) {
+	t.Helper()
 	chExec(t, base, "DROP TABLE IF EXISTS krateo_audit")
 	chExec(t, base, "DROP TABLE IF EXISTS otel_logs")
-	for _, stmt := range strings.Split(chTables, ";") {
-		chExec(t, base, stmt)
+	chExec(t, base, chTables)
+	chExec(t, base, chLogsColumns+keys)
+}
+
+// The lines of the /events query that compare Timestamp beside TimestampTime.
+const (
+	sinceOnTimestamp    = "\n  AND Timestamp >= toDateTime64({since:Int64}, 9)"
+	minSinceOnTimestamp = "\n  AND Timestamp >= toDateTime64({min_since:Int64}, 9)"
+)
+
+// chRead runs an /events query and returns its answer and the rows ClickHouse read for it. The session's time zone is not UTC: the query's times are
+// unix times, so it must not matter. The settings leave out what would let a second query, or the order of reading, change the count.
+func chRead(t *testing.T, base, q string, params map[string]string) (string, int) {
+	t.Helper()
+	v := url.Values{"session_timezone": {"Asia/Kolkata"}, "wait_end_of_query": {"1"}, "optimize_read_in_order": {"0"}, "use_query_condition_cache": {"0"}}
+	for k, p := range params {
+		v.Set("param_"+k, p)
+	}
+	resp, err := http.Post(base+"?"+v.Encode(), "text/plain", strings.NewReader(q))
+	if err != nil {
+		t.Fatalf("clickhouse: %v", err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clickhouse %d: %s\n%s", resp.StatusCode, b, q)
+	}
+	var summary struct {
+		ReadRows string `json:"read_rows"`
+	}
+	if err := json.Unmarshal([]byte(resp.Header.Get("X-ClickHouse-Summary")), &summary); err != nil {
+		t.Fatalf("X-ClickHouse-Summary: %v", err)
+	}
+	n, err := strconv.Atoi(summary.ReadRows)
+	if err != nil {
+		t.Fatalf("read_rows: %q", summary.ReadRows)
+	}
+	return string(b), n
+}
+
+// chSameAsWithout runs the query and the same query without the given line, wants the same answer from both, and returns the rows each read.
+func chSameAsWithout(t *testing.T, base, q string, params map[string]string, line string) (answer string, with, without int) {
+	t.Helper()
+	old := strings.Replace(q, line, "", 1)
+	answer, with = chRead(t, base, q, params)
+	oldAnswer, without := chRead(t, base, old, params)
+	if answer != oldAnswer {
+		t.Errorf("the answer differs from the one without %q:\nwith:\n%s\nwithout:\n%s", strings.TrimSpace(line), answer, oldAnswer)
+	}
+	return answer, with, without
+}
+
+// Rows on both sides of the window's first second, to the nanosecond, at a five-minute boundary and at midnight UTC: both forms answer what the
+// comparison on TimestampTime alone answered.
+func TestEventsTimeBoundsClickHouse_TheFirstSecond(t *testing.T) {
+	base := chURL(t)
+	midnight := time.Now().UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour).Unix()
+	for _, form := range chLogsForms {
+		for name, since := range map[string]int64{"five-minutes": midnight + 3600, "midnight": midnight, "inside": midnight + 3607} {
+			t.Run(form.name+"/"+name, func(t *testing.T) {
+				chResetLogs(t, base, form.keys)
+				for label, offset := range map[string]int64{"second-before": -1e9, "nano-before": -1, "first-nano": 0, "second-nano": 1, "last-nano": 1e9 - 1, "next-second": 1e9} {
+					body := fmt.Sprintf(`{"object":{"reason":"R","message":"%s","involvedObject":{"namespace":"tenant-a"}}}`, label)
+					chExec(t, base, fmt.Sprintf(`INSERT INTO otel_logs (Timestamp, ServiceName, Body, ResourceAttributes) VALUES (fromUnixTimestamp64Nano(toInt64(%d)), 'k8s', '%s', map('telemetry.source','k8s-events','k8s.namespace.name','tenant-a'))`, since*1e9+offset, body))
+				}
+				scopes := map[string]*nsScope{"unscoped": nil, "scoped from the second": {namespaces: []string{"tenant-a"}, since: map[string]int64{"tenant-a": since}}}
+				for who, scope := range scopes {
+					from := since
+					lines := []string{sinceOnTimestamp}
+					if scope != nil {
+						from = since - 3600 // the window is wider: the namespace's start decides
+						lines = []string{minSinceOnTimestamp}
+					}
+					q, params, err := buildEventsQuery(url.Values{}, scope, from)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, line := range lines {
+						answer, _, _ := chSameAsWithout(t, base, q, params, line)
+						if n := strings.Count(answer, "\n"); n != 4 {
+							t.Errorf("%s: %d rows, want the 4 from the first second on:\n%s", who, n, answer)
+						}
+						for _, label := range []string{"first-nano", "second-nano", "last-nano", "next-second"} {
+							if !strings.Contains(answer, `"`+label+`"`) {
+								t.Errorf("%s: %s is missing:\n%s", who, label, answer)
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// Six days of events: a narrow window, or a namespace that is young, reads a small part of the table in both forms. The newest row is of the last
+// second of a day of the server's: without the condition on Timestamp the newest day is read whole, so the count must not depend on the time of the run.
+func TestEventsTimeBoundsClickHouse_ReadRows(t *testing.T) {
+	base := chURL(t)
+	const rows, span = 1000000, 6 * 24 * 3600
+	for _, form := range chLogsForms {
+		t.Run(form.name, func(t *testing.T) {
+			chResetLogs(t, base, form.keys)
+			now, err := strconv.ParseInt(strings.TrimSpace(chExec(t, base, "SELECT toUnixTimestamp(toStartOfDay(now())) - 1")), 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Every 10000th row is of the namespace the scoped read is for. With optimize_read_in_order off, every row that is not skipped is read.
+			chExec(t, base, fmt.Sprintf(`INSERT INTO otel_logs (Timestamp, ServiceName, Body, ResourceAttributes)
+				SELECT fromUnixTimestamp64Nano(toInt64(%d) * 1000000000 - toInt64(number) * %d), 'k8s',
+				       concat('{"object":{"reason":"R","message":"m', toString(number), '","involvedObject":{"namespace":"', if(number %% 10000 = 0, 'tenant-a', 'other'), '"}}}'),
+				       map('telemetry.source','k8s-events','k8s.namespace.name', if(number %% 10000 = 0, 'tenant-a', 'other'))
+				FROM numbers(%d)`, now, int64(span)*1e9/rows, rows))
+			chExec(t, base, "OPTIMIZE TABLE otel_logs FINAL")
+			young := &nsScope{namespaces: []string{"tenant-a"}, since: map[string]int64{"tenant-a": now - 3*3600}}
+			for _, c := range []struct {
+				name  string
+				scope *nsScope
+				since int64
+				line  string
+			}{
+				{"a window of one hour", nil, now - 3600, sinceOnTimestamp},
+				{"a young namespace, the widest window", young, now - 7*24*3600, minSinceOnTimestamp},
+			} {
+				q, params, err := buildEventsQuery(url.Values{}, c.scope, c.since)
+				if err != nil {
+					t.Fatal(err)
+				}
+				answer, with, without := chSameAsWithout(t, base, q, params, c.line)
+				t.Logf("READ %s, %s: %d rows with the condition on Timestamp, %d without it", form.name, c.name, with, without)
+				if answer == "" {
+					t.Errorf("%s: no rows, the comparison says nothing", c.name)
+				}
+				if with > rows/10 { // a whole day is a sixth of the rows
+					t.Errorf("%s: %d rows read of %d", c.name, with, rows)
+				}
+				if form.byTimestamp && without <= 2*with {
+					t.Errorf("%s: the condition on Timestamp reads %d rows, without it %d: it must read less than half", c.name, with, without)
+				}
+				if !form.byTimestamp && with > without {
+					t.Errorf("%s: the condition on Timestamp makes the read larger: %d rows, without it %d", c.name, with, without)
+				}
+			}
+		})
 	}
 }
 
@@ -112,8 +270,14 @@ func chVisible(t *testing.T, cfg config, scope *nsScope) (audit, events []string
 
 func TestNamespaceSinceClickHouse(t *testing.T) {
 	base := chURL(t)
+	for _, form := range chLogsForms {
+		t.Run(form.name, func(t *testing.T) { testNamespaceSinceClickHouse(t, base, form.keys) })
+	}
+}
+
+func testNamespaceSinceClickHouse(t *testing.T, base, keys string) {
 	cfg := config{clickhouseURL: base, clickhouseUser: "default"}
-	chReset(t, base)
+	chResetLogs(t, base, keys)
 	T := sinceT
 	chRecord(t, base, "tenant-a", T.Add(-24*time.Hour), "a-day-before")
 	chRecord(t, base, "tenant-a", T, "same-second")
@@ -135,6 +299,12 @@ func TestNamespaceSinceClickHouse(t *testing.T) {
 		if strings.Join(e, ",") != strings.Join(want, ",") {
 			t.Errorf("%s: events show %v, want %v", name, e, want)
 		}
+		q, params, err := buildEventsQuery(url.Values{}, scope, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chSameAsWithout(t, base, q, params, minSinceOnTimestamp)
+		chSameAsWithout(t, base, q, params, sinceOnTimestamp)
 	}
 	a := map[string]string{"tenant-a": T.Format(time.RFC3339)}
 	t.Run("1 record one day before the creation", func(t *testing.T) {
